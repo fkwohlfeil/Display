@@ -47,6 +47,7 @@ einem fertig eingerichteten Rechner geht es direkt mit Abschnitt 3 weiter.
 | MoveIt 2 mit Pilz | 2.12.4 | Planen, IK, Punktfolgen |
 | `moveit_py` | 2.12.4 | Verfahren TOTG und Intrinsic |
 | Python | 3.12 mit `tkinter`, PyYAML, NumPy, Pillow | Oberfläche, Rechner, Bildexport der Bahnansicht |
+| ROS 2 Humble auf Ubuntu 22.04 | unterstützt, Unterschiede in Abschnitt 2.8; nicht am Robotermodell durchgemessen | statt Jazzy |
 | Intrinsic-Wrapper | Stand 3, gebaut gegen Intrinsic Core `20260922.0` | Verfahren Intrinsic; liegt fertig im Projekt |
 | Intrinsic Core, Bazel 8.8.0 | – | nur zum Selbstbau des Wrappers (Anhang B) |
 
@@ -578,8 +579,9 @@ es Intrinsic Core, Bazel und rund 19 GB Platz; die Schritte stehen in
 ```bash
 cd ~/Display
 python3 test_fassung_2_3.py                  # Tests ohne ROS, am Ende "OK"
-python3 totg_rechner.py --pruefen            # "moveit_core 2.12.4 <pfad>" und "ok"
-python3 intrinsic_lin_rechner.py --pruefen   # ebenso
+python3 test_fassung_2_4.py                  # ebenso (Humble und Jazzy)
+python3 totg_rechner.py --pruefen            # Distribution, TOTG-Weg, "moveit_core 2.12.4 <pfad>", "ok"
+python3 intrinsic_lin_rechner.py --pruefen   # "moveit_core … <pfad>" und "ok"
 $INTRINSIC_WRAPPER --pruefen                 # "Stand 3, …" und "ok"
 ros2 launch display_launch4.py               # Oberfläche und RViz2
 ```
@@ -618,6 +620,7 @@ Auf dem Rechner:
 └── .cache/bazel/                        Bazel-Cache (rund 19 GB)
 
 /opt/ros/jazzy/                          ROS 2 Jazzy und MoveIt 2 (apt)
+/opt/ros/humble/                         statt dessen unter Humble (Abschnitt 2.8)
 /tmp/urdf_gui_moveit_*/                  Arbeitsordner von move_group (zur Laufzeit)
 /tmp/urdf_gui_totg_*/                    Arbeitsordner der Rechner (zur Laufzeit)
 ```
@@ -632,10 +635,11 @@ Display/
 ├── bmKinematic.urdf                 Standardmodell
 ├── bahn_viewer3.py                  Bahnansicht, eigenständig
 ├── einstellungen.py  stil.py  matrix.py  anzeige.py  urdf_modell.py
-│   kinematik.py  moveit_konfig.py  bahn.py  totg_prozess.py  ros_bruecke.py
+│   kinematik.py  ros_fassung.py  moveit_konfig.py  bahn.py
+│   totg_prozess.py  ros_bruecke.py
 │                                    Basismodule
 ├── konvention.py  sequenz.py  totg_folge.py  intrinsic_folge.py
-│                                    Rechenmodule ohne Tk und ROS
+│   totg_nachbau.py                  Rechenmodule ohne Tk und ROS
 ├── totg_rechner.py  intrinsic_lin_rechner.py
 │                                    Rechner, laufen als Kindprozesse
 ├── intrinsic_lin_auftrag.py         Joint Limits lesen; Hilfsskript
@@ -655,17 +659,86 @@ Display/
 Welche Datei wozu dient, beschreibt Teil I, Abschnitt 3.2; die Ablageorte zur
 Laufzeit stehen in Abschnitt 12.
 
+### 2.8 Unter ROS 2 Humble (Ubuntu 22.04)
+
+Die Software läuft auch unter ROS 2 Humble. Welche Distribution geladen ist,
+erkennt sie beim Start selbst; die Fußzeile zeigt `ROS 2 Humble` bzw.
+`ROS 2 Jazzy`, das Protokoll nennt dazu die MoveIt-Fassung. Einzustellen gibt
+es nichts. Die Abschnitte 2.1 bis 2.7 gelten mit diesen Abweichungen:
+
+| Stelle | unter Humble |
+|---|---|
+| 2.1 Ubuntu unter WSL | `Ubuntu-22.04` statt `Ubuntu-24.04` (`wsl --install -d Ubuntu-22.04`); Humble braucht genau Ubuntu 22.04 |
+| 2.4 Paketquelle | wie dort; `echo "$V $U"` zeigt `jammy` statt `noble`, in `Suites` entsprechend `jammy jammy-updates jammy-backports` |
+| 2.4 Pakete | `ros-humble-…` statt `ros-jazzy-…`, siehe unten; TRAC-IK gibt es für Humble nicht als Paket |
+| 2.4 Pilz-Patch | `git clone -b humble …`; das Skript erkennt Pilz 2.5.x selbst und wählt die passenden Anker |
+| 2.5 Wrapper | unverändert; der fertige Wrapper braucht glibc ab 2.29, Ubuntu 22.04 hat 2.35 |
+| Python | 3.10 statt 3.12 |
+
+::: anwenden
+```bash
+# ROS 2, MoveIt 2 (mit Pilz und KDL) und moveit_py
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y ros-humble-desktop ros-dev-tools ros-humble-moveit ros-humble-moveit-py
+
+# Python-Pakete der Oberfläche
+sudo apt install -y python3-tk python3-yaml python3-numpy python3-pil
+
+# ROS in jedem neuen Terminal laden
+echo "source /opt/ros/humble/setup.bash" >> ~/.bashrc
+source ~/.bashrc
+```
+:::
+
+::: pruefen
+```bash
+cd ~/Display
+python3 ros_fassung.py               # "ROS 2 Humble (aus ROS_DISTRO), moveit_core 2.5.x: … Humble-Form"
+python3 totg_rechner.py --pruefen    # "TOTG: Nachbau (totg_nachbau.py) …" und "ok"
+python3 intrinsic_lin_rechner.py --pruefen   # "moveit_core 2.5.x <pfad>" und "ok"
+```
+:::
+
+::: fehler
+- **`intrinsic_lin_rechner.py --pruefen` meldet `moveit.planning` fehlt:**
+  `sudo apt install ros-humble-moveit-py`. TOTG braucht es unter Humble nicht,
+  Intrinsic schon (Kinematik).
+- **Fußzeile zeigt `ROS 2 unbekannt`:** Die Oberfläche wurde ohne geladene
+  ROS-Umgebung gestartet; `source /opt/ros/humble/setup.bash` und neu starten.
+:::
+
+Was sich in der Bedienung unterscheidet:
+
+- **TOTG** rechnet unter Humble nicht MoveIt selbst, sondern der Nachbau
+  `totg_nachbau.py`: derselbe Algorithmus wie MoveIt 2.12.4, in Python. Der
+  Grund ist, dass `moveit_py` unter Humble (2.5.10) kein TOTG anbietet. Der
+  Nachbau ist an den TOTG-Bahnen im Ordner `TCP_Fahrten/` abgeglichen, die
+  MoveIt unter Jazzy gerechnet hat; er trifft sie auf etwa 1e‑5 Grad. In
+  Bericht und CSV steht unter `moveit_version` zum Beispiel
+  `2.12.4 nachgebaut (Python), geladen 2.5.10`.
+- **Verzögerung (`dec`, Abschnitt 5.2)** liest Pilz unter Humble nicht;
+  gebremst wird mit der Beschleunigungsgrenze. Steht ein anderer Wert im
+  Feld, sagt das Protokoll beim Start von move_group, für welche Achsen.
+- **„Bahn auf Kollisionen prüfen“ (Abschnitt 5.5):** Unter Humble prüft
+  move_group jede fertige Bahn fest. „Aus“ gibt deshalb in der SRDF alle
+  Linkpaare frei. Ein Start, der als einziger Punkt in Kollision liegt, wird
+  unter Humble nicht abgelehnt.
+- **TRAC-IK (Abschnitt 5.4)** steht unter Humble nur nach einem Quellbau zur
+  Verfügung; ohne ihn meldet das Protokoll das beim Start von move_group.
+  KDL und LMA sind in `ros-humble-moveit` enthalten.
+
 ## 3 Starten und Beenden
 
 In einem Terminal mit ROS-Umgebung:
 
 ```bash
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/jazzy/setup.bash        # unter Humble: /opt/ros/humble/setup.bash
 cd ~/Display
 ros2 launch display_launch4.py
 ```
 
-Es öffnen sich das Hauptfenster und nach etwa 1,5 s RViz2. Varianten:
+Es öffnen sich das Hauptfenster und nach etwa 1,5 s RViz2. Die Fußzeile nennt
+die geladene Distribution (`ROS 2 Jazzy` oder `ROS 2 Humble`). Varianten:
 
 | Aufruf | Wirkung |
 |---|---|

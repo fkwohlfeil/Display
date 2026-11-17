@@ -222,7 +222,10 @@ class Bruecke(unittest.TestCase):
 class PlanFelder(unittest.TestCase):
 
     def test_stand(self):
-        self.assertEqual(moveit_konfig.STAND, 2)
+        # 2 brachte PLAN_FIELDS ohne die wirkungslosen Felder. Seit 2.4 ist
+        # es Stand 3 (Humble-Form der Parameterdatei); die Felder sind
+        # dieselben geblieben, das prueft test_felder.
+        self.assertGreaterEqual(moveit_konfig.STAND, 2)
 
     def test_felder(self):
         schluessel = [f[0] for f in moveit_konfig.PLAN_FIELDS]
@@ -313,7 +316,8 @@ class Oberflaeche(unittest.TestCase):
                 break
         else:
             self.fail("MODUL_STAENDE nicht gefunden")
-        self.assertEqual(len(staende), 10)
+        # Seit 2.4 elf: ros_fassung ist dazugekommen.
+        self.assertEqual(len(staende), 11)
         for name, soll in staende.items():
             modul = importlib.import_module(name)
             self.assertEqual(modul.STAND, soll, name)

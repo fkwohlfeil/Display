@@ -11,7 +11,8 @@ Installation beschreibt Teil II, Abschnitt 2.
 
 ## 1 Zweck und Umfang
 
-Die Software ist eine Tkinter-Oberfläche für ROS 2 (Jazzy) und MoveIt 2. Sie
+Die Software ist eine Tkinter-Oberfläche für ROS 2 (Humble und Jazzy) und
+MoveIt 2. Welche Distribution läuft, erkennt sie selbst (Abschnitt 4.15). Sie
 
 - lädt eine URDF, zeigt Gelenke, Links und Frames an und lässt das Modell
   bearbeiten (Glieder anhängen, einfügen, herausnehmen, Kopplungen, Aussehen),
@@ -41,10 +42,12 @@ Stand-Nummer. Die Oberfläche prüft sie beim Start bzw. beim Auftrag.
 
 | Datei | Konstante | Wert | geprüft durch |
 |---|---|---|---|
-| `einstellungen`, `moveit_konfig`, `totg_prozess`, `ros_bruecke` | `STAND` | 2 | `urdf_gui.MODUL_STAENDE` / `pruefe_stand()` beim Import, Abbruch bei Abweichung |
-| `stil`, `matrix`, `anzeige`, `urdf_modell`, `kinematik`, `bahn` | `STAND` | 1 | ebenso |
+| `moveit_konfig` | `STAND` | 3 | `urdf_gui.MODUL_STAENDE` / `pruefe_stand()` beim Import, Abbruch bei Abweichung; 3 seit Fassung 2.4 (Humble-Form der Parameterdatei) |
+| `einstellungen`, `totg_prozess`, `ros_bruecke` | `STAND` | 2 | ebenso |
+| `stil`, `matrix`, `anzeige`, `urdf_modell`, `kinematik`, `bahn`, `ros_fassung` | `STAND` | 1 | ebenso |
 | `totg_folge.py` | `STAND` | 2 | `urdf_gui.py` verlangt ≥ 2; geht als `stand` in den TOTG-Auftrag |
 | `totg_rechner.py` | `STAND` | 2 | lehnt Aufträge mit höherem `stand` ab |
+| `totg_nachbau.py` | `STAND` | 1 | geht als `totg_nachbau_stand` in die Antwort (nur unter Humble) |
 | `intrinsic_folge.py` | `STAND` / `AUFTRAG_STAND` | 1 / 6 | `urdf_gui.py` verlangt genau 1; `AUFTRAG_STAND` geht in den Auftrag |
 | `intrinsic_lin_rechner.py` | `STAND` / `WRAPPER_STAND` | 6 / 3 | lehnt Aufträge mit höherem Stand ab; verlangt Wrapper ≥ 3 |
 | `intrinsic_lin_auftrag.py` | `STAND` | 1 | – (Hilfsskript) |
@@ -108,18 +111,18 @@ Die Installation Schritt für Schritt steht in Teil II, Abschnitt 2.
 
 | Komponente | Zweck | Hinweis |
 |---|---|---|
-| ROS 2 Jazzy, `rclpy`, `tf2_ros` | TF, Topics, Services | ohne ROS startet die GUI trotzdem („Nur Anzeige und FK“) |
-| MoveIt 2 mit Pilz-Planner (`moveit_ros_move_group`) | Planung, IK | getestet mit `moveit_core` 2.12.4 |
-| `moveit_py` (`ros-jazzy-moveit-py`) | TOTG- und Intrinsic-Rechner | `python3 totg_rechner.py --pruefen` |
+| ROS 2 Jazzy oder Humble, `rclpy`, `tf2_ros` | TF, Topics, Services | ohne ROS startet die GUI trotzdem („Nur Anzeige und FK“) |
+| MoveIt 2 mit Pilz-Planner (`moveit_ros_move_group`) | Planung, IK | getestet mit `moveit_core` 2.12.4; unter Humble 2.5.x (Abschnitt 4.15) |
+| `moveit_py` (`ros-jazzy-moveit-py` bzw. `ros-humble-moveit-py`) | TOTG- und Intrinsic-Rechner; unter Humble nur Intrinsic | `python3 totg_rechner.py --pruefen`, `python3 intrinsic_lin_rechner.py --pruefen` |
 | RViz2 | Anzeige | optional (`rviz:=false`) |
-| Python 3.12 mit `tkinter`, `PyYAML` | GUI, Parameterdateien | NumPy nur im Intrinsic-Rechner (Singulärwerte) |
+| Python 3.12 (Jazzy) bzw. 3.10 (Humble) mit `tkinter`, `PyYAML` | GUI, Parameterdateien | NumPy nur im Intrinsic-Rechner (Singulärwerte); Code ohne Sprachmittel nach 3.10 |
 | `intrinsic_toppra_wrapper` | Kurve, Resampling, TOPP-RA aus Intrinsic Core | fertig im Projekt (`intrinsic_toppra_wrapper/bin/`), Pfad über `INTRINSIC_WRAPPER`; Selbstbau mit Bazel |
 | Pillow (optional) | JPEG/PNG-Export im Bahn-Viewer | sonst PostScript (`.eps`) |
 
 ### 2.2 Starten
 
 ```bash
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/jazzy/setup.bash                   # bzw. /opt/ros/humble/setup.bash
 cd ~/Display
 ros2 launch display_launch4.py                     # GUI + RViz2
 ros2 launch display_launch4.py urdf:=/pfad/robot.urdf
@@ -188,21 +191,23 @@ Zur Laufzeit gibt es bis zu fünf Arten von Prozessen:
 | `anzeige.py` | gewählte Anzeigekonvention, Singleton | `Anzeigekonvention`, `ANZEIGE` |
 | `urdf_modell.py` | URDF lesen, ändern, prüfen, speichern | `parse`, `validate_root`, `append_limb`, `insert_limb`, `remove_limb`, `save_urdf` |
 | `kinematik.py` | Forward Kinematics, Layout des Gelenkbaums | `forward_kinematics`, `root_links`, `leaf_links`, `tree_layout` |
-| `moveit_konfig.py` | Konfiguration, SRDF, Parameterdatei, `move_group`-Prozess | `MoveItConfig`, `MoveItProcess`, `build_srdf` |
+| `ros_fassung.py` | ROS-Distribution und MoveIt-Form erkennen | `aktuell`, `erkennen`, `Fassung`, `STIL_HUMBLE`, `STIL_JAZZY`, `paket_vorhanden` |
+| `moveit_konfig.py` | Konfiguration, SRDF, Parameterdatei (Humble- oder Jazzy-Form), `move_group`-Prozess | `MoveItConfig`, `MoveItProcess`, `build_srdf`, `srdf_alle_paare_frei` |
 | `bahn.py` | Zustände, Interpolation, Abtaster, Recorder | `TrajectoryPlayer`, `PathRecorder`, `hermite`, `STATE_*` |
 | `totg_prozess.py` | Rechner als kurzer Kindprozess | `TotgProzess` |
 | `ros_bruecke.py` | rclpy-Node, TF, Service-Aufrufe | `RosBridge` |
 | `sequenz.py` | Punktliste, Modalzustand, Prüfung, Nutzlast | `lies_liste`, `Folge`, `Punkt`, `Befund`, `loese_achsziel` |
 | `totg_folge.py` | TOTG-Auftrag, Antwort, Eckwerte, CSV-Kopf | `anfrage`, `antwort_lesen`, `abschnitte`, `eckwerte` |
 | `intrinsic_folge.py` | Intrinsic-Auftrag, Antwort, CSV-Kopf | `anfrage`, `antwort_lesen`, `pruefe_parameter` |
-| `totg_rechner.py` | TOTG über `moveit_py` (Kindprozess) | `rechne`, `params_fuer_moveitpy`, `verketten` |
+| `totg_rechner.py` | TOTG über `moveit_py` (Kindprozess); unter Humble über `totg_nachbau` | `rechne`, `rechne_nachbau`, `totg_quelle`, `params_fuer_moveitpy`, `verketten` |
+| `totg_nachbau.py` | TOTG nach MoveIt 2.12.4 in Python, ohne ROS und NumPy | `Modell`, `zeitparametrieren`, `kopplungs_hinweis`, `VORLAGE` |
 | `intrinsic_lin_rechner.py` | LIN/PTP nach Intrinsic Core mit MoveIt-IK (Kindprozess) | `rechne`, `MoveItKinematik`, `ik_kette`, `tcp_pruefung` |
 | `intrinsic_lin_auftrag.py` | Joint Limits aus der Parameterdatei; Hilfsskript TOTG→LIN-Auftrag | `parameter_lesen`, `grenzen_lesen` |
 | `bahn_viewer3.py` | 3D-Bahnansicht, eigenständig | `BahnViewer`, `Track`, `Camera` |
 
 Abhängigkeiten laufen nur in eine Richtung: Die Basismodule bilden eine Kette
 `einstellungen → stil → matrix → anzeige → urdf_modell → kinematik →
-moveit_konfig → bahn → totg_prozess → ros_bruecke`, in der jedes Modul nur
+ros_fassung → moveit_konfig → bahn → totg_prozess → ros_bruecke`, in der jedes Modul nur
 Vorgänger und die reinen Rechenmodule importiert. `urdf_gui.py` importiert alles,
 importiert wird es von niemandem (die Tests lesen es als Text, siehe
 Abschnitt 8).
@@ -229,6 +234,13 @@ Auftrags nie als neue gelten.
 bringt eine eigene rclcpp-Laufzeit mit. Deshalb laufen TOTG und die
 Intrinsic-IK in `totg_rechner.py` bzw. `intrinsic_lin_rechner.py`, nie im
 GUI-Prozess.
+
+**TOTG kommt aus MoveIt.** Ausnahme ist Humble: `moveit_py` 2.5.10 bindet kein
+TOTG, und es gibt dort keinen anderen Weg von Python zu MoveIt. Nur dann
+rechnet `totg_nachbau.py`, ein Zeile für Zeile übertragener Nachbau von
+MoveIt 2.12.4, abgeglichen an Bahnen von MoveIt selbst
+(`test_totg_nachbau_csv.py`). Die Antwort sagt in `totg_quelle`, welcher Weg
+es war.
 
 **Eine Kinematik für die Planung.** Die Inverse Kinematics (IK) kommt
 ausschließlich aus MoveIt (`/compute_ik` bzw. `moveit_py` mit derselben
@@ -594,6 +606,47 @@ gleichzeitig laden; die aktive gibt den Takt vor, die Marker der anderen laufen
 zur gleichen Zeit seit Bahnbeginn mit. `--pruefen datei.csv …` liest nur ein und
 berichtet.
 
+### 4.15 Humble und Jazzy: `ros_fassung`, `totg_nachbau`
+
+**Erkennen.** `ros_fassung.aktuell()` liest einmal je Prozess die Umgebung:
+`ROS_DISTRO` (sonst `/opt/ros/<name>` in `AMENT_PREFIX_PATH`) für die Anzeige,
+die Fassung von `moveit_core` aus dem ersten Präfix, das es führt, für die
+Form der Parameterdatei. Vor MoveIt 2.9 gilt `STIL_HUMBLE`, ab 2.9
+`STIL_JAZZY` (geprüft an den Quellen 2.7.4, 2.8.0, 2.9.0, 2.10.0); ohne
+`moveit_core` entscheidet die Distribution, ohne beides die Jazzy-Form wie
+bisher. Kein Import von ROS oder MoveIt, deshalb auch im GUI-Prozess erlaubt.
+`urdf_gui.FASSUNG` hält das Ergebnis; die Fußzeile zeigt `FASSUNG.text()`, das
+Protokoll beim Start `FASSUNG.beschreibung()`.
+
+**Was die Form ändert.** `MoveItConfig.params_yaml(urdf, srdf, stil=None)`
+schreibt die Pipeline über `_pipeline_jazzy()` (unverändert, zeichengleich
+zum Stand vor 2.4) oder `_pipeline_humble()`; `limits_yaml(…, verzoegerung)`
+lässt unter Humble die Pilz-Verzögerung weg (Pilz 2.5 deklariert sie selbst
+und scheitert an einem schon deklarierten Parameter); `srdf_wirksam()` gibt
+unter Humble bei abgeschalteter Kollisionsprüfung alle Linkpaare frei, weil
+`PlanningPipeline::configure` dort `checkSolutionPaths(true)` fest setzt.
+`hinweise_fassung()` liefert die Sätze, die `_moveit_start` danach ins
+Protokoll schreibt (Verzögerung, Kollisionsprüfung, TRAC-IK ohne Paket).
+
+**TOTG.** `totg_rechner.totg_quelle()` nimmt MoveIt, wann immer
+`RobotTrajectory.apply_totg_time_parameterization` existiert; sonst in der
+Humble-Form `rechne_nachbau()`, sonst ist es ein Fehler mit Paketname.
+`totg_nachbau` ist Path/Trajectory aus
+`time_optimal_trajectory_generation.cpp` (2.12.4) Zeile für Zeile, dazu was
+`computeTimeStamps` aus dem RobotModel liest: Variablen der Gruppe aus der
+SRDF-Kette in Tiefensuchreihenfolge, Grenzen wie `RobotModelLoader`
+(URDF, dann `robot_description_planning.joint_limits`), `unwind` für
+Endlosgelenke, Zeitstempel wie `Duration::from_seconds`. Eigenheiten der
+Vorlage bleiben erhalten, weil sie das Ergebnis prägen (Abschnitt 9,
+Punkt 6). Gerundet wird anders als mit Eigen; die Bahnen stimmen auf etwa
+1e‑7 rad, nicht bitgenau.
+
+**Was gleich bleibt.** Kinematik und IK kommen unter beiden aus MoveIt;
+`moveit_py` 2.5.10 hat `get_pose`, `set_from_ik`, `get_jacobian` und
+`joint_positions` mit demselben Verhalten bei gekoppelten Gelenken. Die
+Nachrichten an `move_group` (`GetMotionPlan`, `GetMotionSequence`,
+`GetPositionIK`) sind in beiden Fassungen gleich.
+
 ## 5 Schnittstellen
 
 ### 5.1 ROS 2
@@ -715,6 +768,26 @@ statt `2`, `1.0e-05` statt `1e-05`); eine Ganzzahl an einer double-Stelle beende
 `move_group`. Dieselbe Datei lesen TOTG- und Intrinsic-Rechner (über
 `params_fuer_moveitpy` umgeschrieben).
 
+In der Humble-Form (MoveIt vor 2.9, Abschnitt 4.15) unterscheidet sich nur der
+Pipeline-Block, und die Zeilen `has_deceleration_limits`/`max_deceleration`
+fehlen:
+
+```yaml
+    pilz_industrial_motion_planner:
+      planning_plugin: pilz_industrial_motion_planner/CommandPlanner
+      request_adapters: "default_planner_request_adapters/AddRuckigTrajectorySmoothing*
+        default_planner_request_adapters/ResolveConstraintFrames
+        default_planner_request_adapters/FixWorkspaceBounds
+        default_planner_request_adapters/FixStartStateBounds"   # ein Text, eine Zeile
+      start_state_max_bounds_error: 0.0   # FixStartStateBounds rückt nichts zurecht
+      sampling_time: 0.1
+```
+
+`FixStartStateCollision` bleibt weg: Es würde einen Start in Kollision durch
+einen gewürfelten Nachbarzustand ersetzen und den echten davorsetzen.
+Geprüft und angezeigt wird jede Bahn unter Humble ohnehin
+(`PlanningPipeline::configure`).
+
 Die SRDF hat genau eine Planning Group (`manipulator`) als Kette Root-Link →
 Tip, einen Group State „null“ und `disable_collisions` für benachbarte Links.
 
@@ -753,7 +826,11 @@ python3 <rechner>.py --pruefen [WRAPPER]         # nur Umgebung prüfen
 {"ok": true, "gelenke": [...], "punkte": [[t, [pos…], [vel…]], …],
  "dauer_s": 4.08, "teilbahnen": [n, …], "eingang": 8,
  "rechenzeit_s": 0.02, "start_s": 3.1,
- "moveit_version": "2.12.4", "moveit_pfad": "…"}
+ "moveit_version": "2.12.4", "moveit_pfad": "…",
+ "totg_quelle": "MoveIt (moveit_py)"}
+// unter Humble: "totg_quelle": "Nachbau (totg_nachbau.py)",
+//   "moveit_version": "2.12.4 nachgebaut (Python), geladen 2.5.10",
+//   "totg_nachbau_stand": 1
 ```
 
 ### 5.6 Intrinsic: Auftrag und Antwort
@@ -1021,6 +1098,10 @@ Alle aktuellen Tests laufen ohne ROS, ohne Tk und ohne Bildschirm
 
 ```bash
 python3 test_fassung_2_3.py            # 20 Tests: Aufräumarbeiten 2.3 (s. unten)
+python3 test_fassung_2_4.py            # 11 Tests: Humble/Jazzy in GUI und totg_rechner
+python3 test_ros_fassung.py            # 15 Tests: Erkennung, Humble-Form der Parameterdatei
+python3 test_totg_nachbau.py           # 24 Tests: TOTG-Nachbau gegen Handrechnung
+python3 test_totg_nachbau_csv.py       #  2 Tests: TOTG-Nachbau gegen 6 Bahnen von MoveIt 2.12.4
 python3 test_intrinsic_folge.py        # 33 Tests: Auftrag Intrinsic (Stub-Wrapper)
 python3 test_intrinsic_lin_rechner.py  # 35 Tests: Ablauf des Rechners, Stub-Wrapper
 python3 test_gui_intrinsic.py          # 10 Tests: GUI-Methoden, aus urdf_gui.py herausgelöst
@@ -1029,7 +1110,9 @@ python3 test_sequenz_kugeln.py         #  4 Tests: kugeln_pruefen
 python3 mutation_intrinsic_folge.py    # Mutationsproben gegen test_intrinsic_folge.py
 ```
 
-Stand der Dokumentation: alle 108 Tests grün. `test_gui_intrinsic.py` liest
+Stand der Dokumentation zu Fassung 2.3: alle 108 Tests grün. Die 52 Tests
+von Fassung 2.4 brauchen weder ROS noch Tk; drei davon lesen YAML und werden
+ohne PyYAML übersprungen. `test_gui_intrinsic.py` liest
 `urdf_gui.py` als Quelltext (`ast`) und hängt einzelne Methoden an ein
 Stub-Objekt – die GUI selbst lässt sich ohne Tk/ROS nicht starten.
 `test_fassung_2_3.py` prüft `Folge.nutzlast` (nur Achsziele),
@@ -1062,6 +1145,25 @@ Teil II, Abschnitt 13.
    Verrundungsradius für die ganze Kurve, keine Grenze für Drehgeschwindigkeit
    des Tips.
 5. **Zwei Mutationsproben veraltet** (siehe Abschnitt 8).
+6. **TOTG mit gekoppelten Gelenken (MoveIt 2.12.4).** `computeTimeStamps`
+   liest Grenzen nur für die aktiven Gelenke, `doTimeParameterizationCalculations`
+   legt die Bahn aber durch alle Variablen der Gruppe, die gekoppelten
+   eingeschlossen; `Trajectory` prüft dann die ersten n Dimensionen gegen die
+   n Grenzen. Bei `bmKinematic` (joint6 an joint5 gekoppelt, vor joint7) trägt
+   joint6 die Grenzen von joint7, und joint7 ist unbegrenzt. In den TOTG-Bahnen
+   unter `TCP_Fahrten/` war joint7 nie die schnellste Achse (höchstens
+   0,81 rad/s bei 1 rad/s Grenze); bei Bahnen, in denen joint7 führt, kann es
+   seine Grenze überschreiten. Der Nachbau rechnet bewusst genauso, damit
+   Humble und Jazzy dieselben Bahnen liefern, und schreibt den Fall in
+   `totg.log`. MoveIt 2.5.10 (Humble) rechnete anders: alle Variablen mit
+   eigenen Grenzen.
+7. **Unter Humble:** Pilz liest keine eigene Verzögerungsgrenze; die
+   Kollisionsprüfung der fertigen Bahn ist fest eingebaut und lässt einen
+   Start durch, der allein in Kollision liegt; TRAC-IK gibt es nicht als
+   Paket. Die Software sagt es jeweils im Protokoll (Abschnitt 4.15). Der
+   Humble-Weg ist ohne ROS getestet (Parameterdatei, Erkennung, Nachbau gegen
+   MoveIt-Bahnen), aber nicht auf einem Humble-Rechner mit move_group
+   durchgefahren.
 
 ### 9.1 Behoben in Fassung 2.3
 
@@ -1074,6 +1176,16 @@ Teil II, Abschnitt 13.
 | Felder ohne Wirkung im Reiter „Fahrt“ | `goal_position_tol`, `max_step`, `jump_threshold` entfernt; `goal_orientation_tol` heißt „Zieltoleranz Achsen“ | `moveit_konfig` (2) |
 | Absolute Pfade | Pfade relativ zum Modulordner, Umgebungsvariablen; Beschreibungen der Launch-Argumente | `einstellungen` (2), `display_launch4.py` |
 | Aufräumbedarf | `.gitignore`; `Zone.Identifier`, `--wrapper` gelöscht; `__pycache__` aus dem Index; Archiv und alte Arbeitsdateien nach `archiv/` | – |
+
+### 9.2 Neu in Fassung 2.4
+
+| Punkt | Änderung | Module (Stand) |
+|---|---|---|
+| Nur unter Jazzy lauffähig | Distribution und MoveIt-Form werden erkannt und in der Fußzeile angezeigt | `ros_fassung` (1), `urdf_gui` |
+| Parameterdatei nur in Jazzy-Form | Humble-Form (MoveIt 2.5) dazu; Jazzy-Form zeichengleich | `moveit_konfig` (3) |
+| TOTG unter Humble nicht verfügbar (`moveit_py` 2.5.10 ohne TOTG) | Nachbau von MoveIt 2.12.4, abgeglichen an sechs MoveIt-Bahnen | `totg_nachbau` (1), `totg_rechner` |
+| Pilz-Patch nur für 2.12.4 | zweiter Regelsatz für Pilz 2.5.x, gewählt nach `package.xml` | `patch_pilz_sampling_time_1.py` |
+| Hinweis auf `ros-jazzy-moveit-py` fest im Text | Paketname aus der erkannten Distribution | `totg_rechner`, `intrinsic_lin_rechner` |
 
 ## Anhang A · Konfigurationsreferenz {.unnumbered}
 

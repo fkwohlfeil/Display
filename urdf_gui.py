@@ -1,6 +1,32 @@
 #!/usr/bin/env python3
 """URDF anzeigen, Achsen vorgeben, Vorwaertskinematik rechnen, TF senden.
 
+2.4 laeuft unter ROS 2 Humble und Jazzy.
+
+    Welche Distribution laeuft, erkennt ros_fassung.py beim Start aus der
+    Umgebung (ROS_DISTRO, AMENT_PREFIX_PATH, Fassung von moveit_core). Die
+    Fusszeile zeigt sie an, das Protokoll nennt sie samt MoveIt-Fassung.
+    Eine Wahl gibt es nicht: was folgt, folgt aus dem geladenen MoveIt.
+
+    Parameterdatei (moveit_konfig Stand 3). Unter Humble (MoveIt 2.5) in
+    der alten Form: planning_plugin statt planning_plugins, die Adapter als
+    ein Text unter default_planner_request_adapters/, keine Antwort-
+    Adapter. Die Jazzy-Form ist zeichengleich geblieben.
+
+    TOTG. moveit_py 2.5.10 kennt kein TOTG. totg_rechner.py rechnet unter
+    Humble deshalb mit totg_nachbau.py, einem Nachbau von MoveIt 2.12.4 in
+    Python -- abgeglichen an den TOTG-Bahnen in TCP_Fahrten/, die MoveIt
+    selbst gerechnet hat (test_totg_nachbau_csv.py). Bericht und CSV nennen
+    unter moveit_version, womit gerechnet wurde.
+
+    Intrinsic. Unveraendert; die Kinematik kommt unter beiden ueber
+    moveit_py (ros-humble-moveit-py bzw. ros-jazzy-moveit-py).
+
+    Was unter Humble anders wirkt, steht beim Start von move_group im
+    Protokoll: Pilz 2.5 liest keine eigene Verzoegerungsgrenze, und die
+    Kollisionspruefung der fertigen Bahn ist dort fest eingebaut -- "aus"
+    gibt deshalb alle Linkpaare in der SRDF frei.
+
 2.3 raeumt auf. Keine neue Funktion; was angezeigt wird, stimmt mit dem
 ueberein, was wirkt.
 
@@ -72,6 +98,7 @@ Oberflaeche ist, liegt jetzt in eigenen Modulen neben dieser Datei:
     anzeige         Anzeigekonvention, Singleton ANZEIGE
     urdf_modell     URDF lesen, aendern, pruefen, speichern
     kinematik       Vorwaertskinematik, Baumlayout
+    ros_fassung     ROS-Distribution und MoveIt-Form erkennen (seit 2.4)
     moveit_konfig   MoveItConfig, SRDF, MoveItProcess
     bahn            Zustaende, hermite, TrajectoryPlayer, PathRecorder
     totg_prozess    TotgProzess
@@ -1245,6 +1272,7 @@ import matrix
 import anzeige
 import urdf_modell
 import kinematik
+import ros_fassung
 import moveit_konfig
 import bahn
 import totg_prozess
@@ -1257,7 +1285,8 @@ MODUL_STAENDE = {
     anzeige: 1,
     urdf_modell: 1,
     kinematik: 1,
-    moveit_konfig: 2,
+    ros_fassung: 1,
+    moveit_konfig: 3,
     bahn: 1,
     totg_prozess: 2,
     ros_bruecke: 2,
@@ -1323,6 +1352,10 @@ from bahn import (BRAKE_TIME_S, FOLGE_START_TOL, HOLD_WATCH_MS,
                   moveit_error_text)
 from totg_prozess import (TotgProzess)
 from ros_bruecke import (RosBridge)
+
+# Seit 2.4: welche ROS-Distribution laeuft und in welcher Form MoveIt seine
+# Parameter liest. Einmal je Prozess; die Umgebung aendert sich nicht mehr.
+FASSUNG = ros_fassung.aktuell()
 
 
 # ==========================================================================
@@ -1769,6 +1802,13 @@ class UrdfViewer(tk.Tk):
         if removed:
             self._log(f"{removed} alte Arbeitsordner in "
                       f"{tempfile.gettempdir()} entfernt", "info")
+        # Seit 2.4: womit diese Sitzung rechnet. Einmal, zu Beginn.
+        self._log(FASSUNG.beschreibung(), "ok" if FASSUNG.distro else "warn")
+        if FASSUNG.humble:
+            self._log("Humble: TOTG rechnet totg_nachbau.py (Nachbau von "
+                      "MoveIt 2.12.4), solange moveit_py kein TOTG anbietet; "
+                      "die Kinematik fuer Intrinsic kommt weiter aus "
+                      "moveit_py.", "info")
         strays = self.moveit.strays()
         if strays:
             self._log(f"{len(strays)} move_group laufen bereits "
@@ -2406,10 +2446,13 @@ class UrdfViewer(tk.Tk):
             row=0, column=1)
         ttk.Label(foot, textvariable=self.state_var, style="Foot.TLabel").grid(
             row=0, column=2, sticky="e", padx=(0, 18))
-        ttk.Label(foot, textvariable=self.moveit_var, style="Foot.TLabel").grid(
+        # Seit 2.4. Steht fest, solange die GUI laeuft -- kein Takt noetig.
+        ttk.Label(foot, text=FASSUNG.text(), style="Foot.TLabel").grid(
             row=0, column=3, sticky="e", padx=(0, 18))
+        ttk.Label(foot, textvariable=self.moveit_var, style="Foot.TLabel").grid(
+            row=0, column=4, sticky="e", padx=(0, 18))
         ttk.Label(foot, textvariable=self.refresh_var, style="Foot.TLabel").grid(
-            row=0, column=4, sticky="e")
+            row=0, column=5, sticky="e")
 
     def _make_table(self, parent, columns, padding=(0, 0), tree=None):
         """Treeview mit Karte drumherum. Der waagerechte Balken erscheint nur,
@@ -5036,6 +5079,11 @@ class UrdfViewer(tk.Tk):
         # Ab hier weiss die Probe, welcher Knoten der eigene ist.
         self.ros.reset_moveit(self.moveit.node_name)
 
+        # Seit 2.4: was unter dieser MoveIt-Fassung anders wirkt, als das
+        # Parameterfenster es einstellt. Unter Jazzy nichts.
+        for hinweis in self.moveit_config.hinweise_fassung():
+            self._log(hinweis, "warn")
+
         strays = self.moveit.strays()
         if strays:
             self._log(f"Achtung: {len(strays)} weitere move_group laufen "
@@ -5607,7 +5655,12 @@ class UrdfViewer(tk.Tk):
             "nichts kollidiert, sondern dass niemand hinsieht.\n\n"
             "Die Ausfuehrung bleibt aus: es gibt keine Controller, und die "
             "GUI tastet die geplante Bahn selbst ab. Einschalten nur, wenn "
-            "ros2_control laeuft.")
+            "ros2_control laeuft."
+            + ("\n\nUnter Humble gibt es die beiden Adapter nicht: move_group "
+               "prueft jede fertige Bahn fest. Aus gibt dort alle Linkpaare "
+               "in der SRDF frei. Ein Start, der allein in Kollision liegt, "
+               "wird nicht abgelehnt."
+               if FASSUNG.humble else ""))
 
     def _collision_hint(self):
         """Beim Abschalten einmal deutlich sagen, was das heisst.
@@ -7727,8 +7780,12 @@ class UrdfViewer(tk.Tk):
             f"{auftrag['path_tolerance']:g}, resample_dt "
             f"{auftrag['resample_dt']:g} s, Override "
             f"{auftrag['velocity_scaling'] * 100:g} % / "
-            f"{auftrag['acceleration_scaling'] * 100:g} %. MoveItPy faehrt "
-            f"dafuer hoch, das dauert einige Sekunden.", "ok")
+            f"{auftrag['acceleration_scaling'] * 100:g} %. "
+            + ("Gerechnet wird mit dem Nachbau von MoveIt 2.12.4 "
+               "(totg_nachbau.py), moveit_py unter Humble kennt kein TOTG."
+               if FASSUNG.humble else
+               "MoveItPy faehrt dafuer hoch, das dauert einige Sekunden."),
+            "ok")
 
     def _totg_poll(self):
         """Im Fusszeilentakt: ist die TOTG-Antwort da?

@@ -62,6 +62,12 @@ Herkunft
     move_group -- dieselbe URDF, SRDF und kinematics.yaml. Mit [NACHGEBILDET]
     markiert sind Pruefungen, die der LIN-Planer von Intrinsic ebenso macht.
 
+    Unter Humble gilt dasselbe: moveit_py 2.5.10 kennt RobotState mit
+    get_pose, set_from_ik und get_jacobian, joint_positions setzt dort wie
+    unter Jazzy Variable fuer Variable und zieht gekoppelte Gelenke nach.
+    Die Parameterdatei kommt in der Humble-Form an (moveit_konfig), und
+    MoveItCpp liest sie dort so, wie move_group sie liest.
+
 Was nicht passiert
 
     Keine Kollisionspruefung (der LIN-Planer von Intrinsic prueft danach auf
@@ -920,8 +926,14 @@ def rechne(auftrag, arbeitsordner, kinematik=None):
 # ==========================================================================
 
 def pruefen(wrapper=None):
-    """Nachsehen, ob moveit_py und der Wrapper da sind. Kein Knoten."""
-    code = totg_rechner.pruefen()
+    """Nachsehen, ob moveit_py und der Wrapper da sind. Kein Knoten.
+
+    moveit_py wird hier fuer die Kinematik gebraucht, nicht fuer TOTG --
+    unter Humble wie unter Jazzy (RobotState: get_pose, set_from_ik,
+    get_jacobian gibt es in beiden Fassungen).
+    """
+    code = totg_rechner.moveit_py_pruefen(
+        ("moveit.planning", "moveit.core.robot_state", "geometry_msgs.msg"))
     if wrapper:
         if not os.path.isfile(wrapper):
             print(f"Wrapper fehlt: {wrapper}")

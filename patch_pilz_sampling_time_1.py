@@ -56,7 +56,7 @@ NACHWEIS, DASS DER PATCH LAEUFT
 -------------------------------
 initialize() gibt beim Start eine RCLCPP_WARN-Zeile "PILZ-PATCH aktiv" mit
 Abtastzeit und Build-Zeitstempel aus. Fehlt die Zeile im move_group-Log, ist
-das Binaerpaket aus /opt/ros/jazzy geladen und nicht der Overlay-Build.
+das Binaerpaket aus /opt/ros/<distro> geladen und nicht der Overlay-Build.
 
 VERWENDUNG
 ----------
@@ -79,6 +79,18 @@ darauf reagiert das Skript mit einer eigenen Fehlermeldung statt mit einer
 rclcpp-Ausnahme.
 
 Getestet gegen pilz_industrial_motion_planner 2.12.4 (ROS 2 Jazzy).
+
+HUMBLE
+------
+Fuer pilz_industrial_motion_planner 2.5.x (ROS 2 Humble) gilt ein eigener
+Regelsatz, gewaehlt nach der Version in package.xml. Dieselben vier Eingriffe,
+dieselben Grenzen, dieselbe Zeile "PILZ-PATCH aktiv"; nur die Anker folgen
+dem aelteren Quellstand: Header auf .h statt .hpp, CartesianLimit statt
+cartesian_limits::Params, LOGGER statt getLogger(), planner_context_loader
+ohne Unterstrich, und solve() gibt das Ergebnis von generate() direkt zurueck.
+Die Anker sind gegen die Quellen 2.5.10 geprueft; den Overlay dafuer mit
+`git clone -b humble` holen, nicht mit -b jazzy. Die GUI schreibt die Zeile
+sampling_time unter Humble an dieselbe Stelle wie unter Jazzy.
 """
 
 import argparse
@@ -90,6 +102,7 @@ import sys
 # Version, gegen die die Anker geprueft wurden. Andere Versionen koennen
 # funktionieren, werden aber gemeldet -- siehe pruefe_stand().
 ERWARTETE_VERSION = "2.12.4"
+ERWARTETE_VERSION_HUMBLE = "2.5.10"
 
 # Erkennungsmarke. Steht in jeder geaenderten Datei. Verhindert doppeltes
 # Anwenden und dient --pruefen als Nachweis.
@@ -358,6 +371,155 @@ REGELN = [
 
 
 # ---------------------------------------------------------------------------
+# Ersetzungsregeln fuer Humble (pilz_industrial_motion_planner 2.5.x)
+# ---------------------------------------------------------------------------
+# Dieselben Eingriffe wie oben. Wo der Text derselbe ist, wird er von dort
+# uebernommen; wo nur ein Name abweicht, wird er dort ersetzt -- und jede
+# Ersetzung muss greifen, sonst bricht schon der Import ab.
+
+H_LIMITS_HUMBLE = "include/pilz_industrial_motion_planner/limits_container.h"
+H_CONTEXT_HUMBLE = "include/pilz_industrial_motion_planner/planning_context_base.h"
+
+
+def _umgeschrieben(text, *paare):
+    for alt, neu in paare:
+        if alt not in text:
+            raise AssertionError("Regel fuer Humble: '%s' fehlt in der "
+                                 "Vorlage" % alt.strip())
+        text = text.replace(alt, neu)
+    return text
+
+
+REGELN_HUMBLE = [
+
+    # -- 1a. Konstanten vor der Klassendefinition (Anker wie unter Jazzy) -
+    (H_LIMITS_HUMBLE, REGELN[0][1], REGELN[0][2]),
+
+    # -- 1b. Setter/Getter in den oeffentlichen Teil ----------------------
+    (
+        H_LIMITS_HUMBLE,
+        "  const CartesianLimit& getCartesianLimits() const;\n"
+        "\n"
+        "private:\n",
+
+        _umgeschrieben(REGELN[1][2],
+                       ("  const cartesian_limits::Params& getCartesianLimits()"
+                        " const;\n",
+                        "  const CartesianLimit& getCartesianLimits() const;\n")),
+    ),
+
+    # -- 1c. Feld im privaten Teil ----------------------------------------
+    (
+        H_LIMITS_HUMBLE,
+        "  /// The cartesian limits\n"
+        "  CartesianLimit cartesian_limit_;\n",
+
+        _umgeschrieben(REGELN[2][2],
+                       ("  cartesian_limits::Params cartesian_limits_;\n",
+                        "  CartesianLimit cartesian_limit_;\n")),
+    ),
+
+    # -- 2a. Konstruktor-Initialisierung ----------------------------------
+    (
+        C_LIMITS,
+        "pilz_industrial_motion_planner::LimitsContainer::LimitsContainer()\n"
+        "  : has_joint_limits_(false), has_cartesian_limits_(false)\n"
+        "{\n"
+        "}\n",
+
+        "// " + MARKE + ": sampling_time_ wird auf den Wert vorbelegt, der vor\n"
+        "// dem Patch als Default-Argument von TrajectoryGenerator::generate() galt.\n"
+        "pilz_industrial_motion_planner::LimitsContainer::LimitsContainer()\n"
+        "  : has_joint_limits_(false), has_cartesian_limits_(false), sampling_time_(DEFAULT_SAMPLING_TIME)\n"
+        "{\n"
+        "}\n",
+    ),
+
+    # -- 2b. Implementierung Setter/Getter --------------------------------
+    (
+        C_LIMITS,
+        "const pilz_industrial_motion_planner::CartesianLimit&\n"
+        "pilz_industrial_motion_planner::LimitsContainer::getCartesianLimits() const\n"
+        "{\n"
+        "  return cartesian_limit_;\n"
+        "}\n",
+
+        "const pilz_industrial_motion_planner::CartesianLimit&\n"
+        "pilz_industrial_motion_planner::LimitsContainer::getCartesianLimits() const\n"
+        "{\n"
+        "  return cartesian_limit_;\n"
+        "}\n"
+        "\n"
+        "// " + MARKE + " -----------------------------------------------\n"
+        "void pilz_industrial_motion_planner::LimitsContainer::setSamplingTime(double sampling_time)\n"
+        "{\n"
+        "  sampling_time_ = sampling_time;\n"
+        "}\n"
+        "\n"
+        "double pilz_industrial_motion_planner::LimitsContainer::getSamplingTime() const\n"
+        "{\n"
+        "  return sampling_time_;\n"
+        "}\n"
+        "// ------------------------------------------------------------------------\n",
+    ),
+
+    # -- 3. solve() reicht die Abtastzeit durch ---------------------------
+    (
+        H_CONTEXT_HUMBLE,
+        "    return generator_.generate(getPlanningScene(), request_, res);\n",
+
+        "    // " + MARKE + ": bis zu diesem Patch stand hier ein Aufruf mit\n"
+        "    // drei Argumenten. Das vierte Argument von generate() hat den\n"
+        "    // Vorgabewert 0.1, und weil dieser Aufruf der einzige im Paket ist,\n"
+        "    // war die Abtastzeit damit faktisch fest verdrahtet.\n"
+        "    return generator_.generate(getPlanningScene(), request_, res, limits_.getSamplingTime());\n",
+    ),
+
+    # -- 4a. Include fuer den Catch-Zweig (wie unter Jazzy) ---------------
+    (C_PLANNER, REGELN[6][1], REGELN[6][2]),
+
+    # -- 4b. Parameter einlesen und pruefen -------------------------------
+    (
+        C_PLANNER,
+        "  // Load the planning context loader\n"
+        "  planner_context_loader = std::make_unique<pluginlib::ClassLoader<PlanningContextLoader>>(\n",
+
+        _umgeschrieben(REGELN[7][2],
+                       ("RCLCPP_ERROR(getLogger(),", "RCLCPP_ERROR(LOGGER,"),
+                       ("RCLCPP_WARN(getLogger(),", "RCLCPP_WARN(LOGGER,"),
+                       ("  planner_context_loader_ = std::make_unique",
+                        "  planner_context_loader = std::make_unique")),
+    ),
+
+    # -- 4c. Abtastzeit in den LimitsContainer legen ----------------------
+    (
+        C_PLANNER,
+        "    limits.setJointLimits(aggregated_limit_active_joints_);\n"
+        "    limits.setCartesianLimits(cartesian_limit_);\n",
+
+        _umgeschrieben(REGELN[8][2],
+                       ("    limits.setCartesianLimits(params_);\n",
+                        "    limits.setCartesianLimits(cartesian_limit_);\n")),
+    ),
+]
+
+
+def ist_humble(version):
+    """Quellstand vor 2.9 (Humble 2.5): eigener Regelsatz."""
+    teile = []
+    for stueck in version.split("."):
+        treffer = re.match(r"\d+", stueck)
+        if not treffer:
+            break
+        teile.append(int(treffer.group(0)))
+    return len(teile) >= 2 and tuple(teile[:2]) < (2, 9)
+
+
+def regeln_fuer(version):
+    return REGELN_HUMBLE if ist_humble(version) else REGELN
+
+
+# ---------------------------------------------------------------------------
 # Pruefungen
 # ---------------------------------------------------------------------------
 
@@ -393,9 +555,11 @@ def pruefe_stand(wurzel):
 
     treffer = re.search(r"<version>\s*([^<]+?)\s*</version>", inhalt)
     version = treffer.group(1) if treffer else "?"
-    if version != ERWARTETE_VERSION:
+    erwartet = ERWARTETE_VERSION_HUMBLE if ist_humble(version) else ERWARTETE_VERSION
+    print("Regelsatz: %s" % ("Humble" if ist_humble(version) else "Jazzy"))
+    if version != erwartet:
         print("HINWEIS: Paketversion ist %s, geprueft wurde gegen %s."
-              % (version, ERWARTETE_VERSION))
+              % (version, erwartet))
         print("         Das Skript faehrt fort, bricht aber ab, sobald ein Anker")
         print("         nicht mehr eindeutig passt. Ein Fehlschlag hier bedeutet")
         print("         nicht, dass der Patch unmoeglich ist -- nur, dass die")
@@ -413,8 +577,8 @@ def schreib(pfad, inhalt):
         fh.write(inhalt)
 
 
-def betroffene_dateien():
-    return sorted({regel[0] for regel in REGELN})
+def betroffene_dateien(regeln=REGELN):
+    return sorted({regel[0] for regel in regeln})
 
 
 # ---------------------------------------------------------------------------
@@ -423,11 +587,12 @@ def betroffene_dateien():
 
 def befehl_pruefen(wurzel):
     version = pruefe_stand(wurzel)
+    regeln = regeln_fuer(version)
     print("Paket:   pilz_industrial_motion_planner %s" % version)
     print("Pfad:    %s\n" % os.path.abspath(wurzel))
 
     offen, fertig = [], []
-    for rel in betroffene_dateien():
+    for rel in betroffene_dateien(regeln):
         pfad = os.path.join(wurzel, rel)
         if not os.path.isfile(pfad):
             fehler("Datei fehlt: %s" % rel)
@@ -451,12 +616,13 @@ def befehl_pruefen(wurzel):
 
 
 def befehl_anwenden(wurzel, zeige_diff):
-    pruefe_stand(wurzel)
+    version = pruefe_stand(wurzel)
+    regeln = regeln_fuer(version)
 
     # Schritt 1: alles einlesen und pruefen, nichts schreiben.
     # Ein halb angewendeter Patch ist schlimmer als gar keiner.
     inhalte = {}
-    for rel in betroffene_dateien():
+    for rel in betroffene_dateien(regeln):
         pfad = os.path.join(wurzel, rel)
         if not os.path.isfile(pfad):
             fehler("Datei fehlt: %s" % rel)
@@ -470,7 +636,7 @@ def befehl_anwenden(wurzel, zeige_diff):
     original = dict(inhalte)
 
     # Schritt 2: Anker pruefen und ersetzen -- weiterhin nur im Speicher.
-    for nummer, (rel, anker, ersatz) in enumerate(REGELN, start=1):
+    for nummer, (rel, anker, ersatz) in enumerate(regeln, start=1):
         anzahl = inhalte[rel].count(anker)
         if anzahl != 1:
             fehler("Regel %d (%s): Anker kommt %d-mal vor, erwartet genau einmal.\n"
@@ -479,7 +645,7 @@ def befehl_anwenden(wurzel, zeige_diff):
         inhalte[rel] = inhalte[rel].replace(anker, ersatz, 1)
 
     # Schritt 3: Sicherung anlegen, dann schreiben.
-    for rel in betroffene_dateien():
+    for rel in betroffene_dateien(regeln):
         pfad = os.path.join(wurzel, rel)
         sicherung = pfad + BACKUP_ENDUNG
         if os.path.exists(sicherung):
@@ -492,18 +658,19 @@ def befehl_anwenden(wurzel, zeige_diff):
 
     if zeige_diff:
         print()
-        for rel in betroffene_dateien():
+        for rel in betroffene_dateien(regeln):
             for zeile in difflib.unified_diff(
                     original[rel].splitlines(keepends=True),
                     inhalte[rel].splitlines(keepends=True),
                     fromfile="a/" + rel, tofile="b/" + rel):
                 sys.stdout.write(zeile)
 
+    distro = "humble" if ist_humble(version) else "jazzy"
     print("\nPatch angewendet. Naechste Schritte:")
     print("    cd ~/ws_moveit")
     print("    colcon build --packages-select pilz_industrial_motion_planner \\")
     print("                 --cmake-args -DCMAKE_BUILD_TYPE=Release")
-    print("    source /opt/ros/jazzy/setup.bash")
+    print("    source /opt/ros/%s/setup.bash" % distro)
     print("    source ~/ws_moveit/install/setup.bash")
     print("    source ~/ros2_ws/install/setup.bash")
     print("    ros2 pkg prefix pilz_industrial_motion_planner   # muss ~/ws_moveit/install zeigen")
@@ -512,9 +679,9 @@ def befehl_anwenden(wurzel, zeige_diff):
 
 
 def befehl_zurueck(wurzel):
-    pruefe_stand(wurzel)
+    regeln = regeln_fuer(pruefe_stand(wurzel))
     zurueckgesetzt = 0
-    for rel in betroffene_dateien():
+    for rel in betroffene_dateien(regeln):
         pfad = os.path.join(wurzel, rel)
         sicherung = pfad + BACKUP_ENDUNG
         if not os.path.exists(sicherung):

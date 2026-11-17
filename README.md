@@ -2,16 +2,16 @@
 
 Projekt auf GitHub: <https://github.com/fkwohlfeil/Display>
 
-Tkinter-Oberfläche für ROS 2 (Jazzy) und MoveIt: URDF laden und bearbeiten,
-Achsen vorgeben, Vorwärtskinematik rechnen, TF senden, Punktfolgen planen,
-abfahren und als CSV aufzeichnen.
+Tkinter-Oberfläche für ROS 2 (Humble und Jazzy) und MoveIt: URDF laden und
+bearbeiten, Achsen vorgeben, Vorwärtskinematik rechnen, TF senden, Punktfolgen
+planen, abfahren und als CSV aufzeichnen.
 
 Für Punktfolgen stehen drei Verfahren nebeneinander, damit man sie vergleichen kann:
 
 | Verfahren | Rechnung | Ort |
 |---|---|---|
 | **Pilz** | `MotionSequenceRequest` an move_group (mit Überschleifen) | `ros_bruecke.py` |
-| **TOTG** | MoveIt `TimeOptimalTrajectoryGeneration` über moveit_py | Kindprozess `totg_rechner.py` |
+| **TOTG** | MoveIt `TimeOptimalTrajectoryGeneration` über moveit_py; unter Humble der Nachbau `totg_nachbau.py` (siehe [Humble und Jazzy](#humble-und-jazzy)) | Kindprozess `totg_rechner.py` |
 | **Intrinsic** | kartesisch linear (LIN) mit Kurve und TOPP-RA aus Intrinsic Core, IK/FK aus MoveIt | Kindprozess `intrinsic_lin_rechner.py` |
 
 Aufgezeichnete Bahnen sieht man sich mit dem eigenständigen `bahn_viewer3.py`
@@ -19,15 +19,20 @@ an. Er braucht weder ROS noch die URDF.
 
 ## Voraussetzungen
 
-- ROS 2 Jazzy mit MoveIt, `moveit_py` (`sudo apt install ros-jazzy-moveit-py`) und RViz2
-- Python 3.12 mit `tkinter` und `PyYAML`
+- ROS 2 **Humble** (Ubuntu 22.04) oder **Jazzy** (Ubuntu 24.04) mit MoveIt,
+  `moveit_py` und RViz2:
+  `sudo apt install ros-humble-moveit-py` bzw. `sudo apt install ros-jazzy-moveit-py`.
+  Welche Distribution läuft, erkennt die GUI selbst und zeigt sie in der
+  Fußzeile an (siehe [Humble und Jazzy](#humble-und-jazzy))
+- Python 3.10 (Humble) bzw. 3.12 (Jazzy) mit `tkinter` und `PyYAML`
 - Für Intrinsic: der `intrinsic_toppra_wrapper`. Er liegt fertig gebaut in
   [intrinsic_toppra_wrapper/bin/](intrinsic_toppra_wrapper/bin/) und wird über
   `INTRINSIC_WRAPPER` eingebunden (`docs/Bedienerdokumentation.md`, Abschnitt 2.5).
-  Braucht Ubuntu 24.04 und einen Prozessor mit AVX2. Selbst bauen mit Bazel nur
-  nach Änderungen am Wrapper (ebenda, Anhang B)
+  Braucht einen Prozessor mit AVX2 und glibc ab 2.29 – also Ubuntu 22.04 oder
+  24.04. Selbst bauen mit Bazel nur nach Änderungen am Wrapper (ebenda, Anhang B)
 - Optional für die einstellbare Pilz-Abtastzeit: MoveIt-Overlay mit
-  [patch_pilz_sampling_time_1.py](patch_pilz_sampling_time_1.py) (Abschnitt 2.4 ebenda)
+  [patch_pilz_sampling_time_1.py](patch_pilz_sampling_time_1.py) (Abschnitt 2.4 ebenda);
+  der Patch kennt Pilz 2.12.4 (Jazzy) und 2.5.x (Humble)
 
 URDF (`bmKinematic.urdf`), Sicherungen (`URDF_Speicher/`) und Aufzeichnungen
 (`TCP_Fahrten/`) liegen standardmäßig neben den Skripten. Umlenken lassen sie
@@ -61,7 +66,7 @@ Weitere Wege (ZIP im Browser, nur ein Ordner) stehen in
 ## Starten
 
 ```bash
-source /opt/ros/jazzy/setup.bash
+source /opt/ros/humble/setup.bash                    # bzw. /opt/ros/jazzy/setup.bash
 cd ~/Display
 
 ros2 launch display_launch4.py                       # GUI + RViz2
@@ -82,6 +87,30 @@ Den Bahn-Viewer startet man ohne ROS:
 python3 bahn_viewer3.py TCP_Fahrten/bahn_20260915_084009.csv
 python3 bahn_viewer3.py --pruefen TCP_Fahrten/*.csv   # nur einlesen, kein Fenster
 ```
+
+## Humble und Jazzy
+
+Die GUI läuft unter beiden Distributionen. Welche gerade läuft, erkennt
+[ros_fassung.py](ros_fassung.py) beim Start aus der Umgebung, die
+`setup.bash` hinterlässt. Die Fußzeile zeigt sie an (`ROS 2 Humble` bzw.
+`ROS 2 Jazzy`), das Protokoll nennt sie samt MoveIt-Fassung. Zu wählen gibt es
+nichts: Was sich ändert, folgt aus dem geladenen MoveIt (moveit_core vor 2.9:
+Humble-Form, ab 2.9: Jazzy-Form).
+
+| | Jazzy (MoveIt 2.12) | Humble (MoveIt 2.5) |
+|---|---|---|
+| Parameterdatei von move_group | `planning_plugins` (Liste), `request_adapters` und `response_adapters` als Listen | `planning_plugin` (Text), `request_adapters` als ein Text, Adapter `default_planner_request_adapters/…`; die Jazzy-Form ist zeichengleich geblieben |
+| TOTG | MoveIt über moveit_py | moveit_py 2.5.10 kennt kein TOTG; es rechnet [totg_nachbau.py](totg_nachbau.py), ein Nachbau von MoveIt 2.12.4 in Python |
+| Intrinsic (IK/FK) | moveit_py | moveit_py, unverändert |
+| Pilz-Verzögerung (`dec`) | wirkt | wird von Pilz 2.5 nicht gelesen; gebremst wird mit der Beschleunigungsgrenze (Hinweis im Protokoll) |
+| „Bahn auf Kollisionen prüfen“ aus | beide Adapter entfallen | move_group prüft fest; „aus“ gibt alle Linkpaare in der SRDF frei |
+
+Der TOTG-Nachbau ist an den TOTG-Bahnen in `TCP_Fahrten/` abgeglichen, die
+MoveIt 2.12.4 selbst gerechnet hat: sechs Bahnen, Genauhalt und verschliffen,
+stimmen Punkt für Punkt auf etwa 1e‑5 Grad und 1e‑4 s
+([test_totg_nachbau_csv.py](test_totg_nachbau_csv.py)). Bericht und CSV nennen
+unter `moveit_version`, womit gerechnet wurde, z. B.
+`2.12.4 nachgebaut (Python), geladen 2.5.10`.
 
 ## Einstellbare Werte
 
@@ -337,10 +366,10 @@ display_launch4.py
       │
       ├─ Basismodule (Abhängigkeit nur nach vorn, kein Zyklus)
       │    einstellungen → stil → matrix → anzeige → urdf_modell → kinematik
-      │    → moveit_konfig → bahn → totg_prozess → ros_bruecke
+      │    → ros_fassung → moveit_konfig → bahn → totg_prozess → ros_bruecke
       │
       ├─ Reine Rechnung (kein Tk, kein ROS, kein NumPy)
-      │    konvention, sequenz, totg_folge, intrinsic_folge
+      │    konvention, sequenz, totg_folge, intrinsic_folge, totg_nachbau
       │
       └─ Kindprozesse (je Auftrag einer, JSON rein und raus, gestartet über TotgProzess)
            totg_rechner.py
@@ -353,7 +382,7 @@ bahn_viewer3.py ── eigenständig, liest nur CSV
 
 | Datei | Inhalt |
 |---|---|
-| `urdf_gui.py` | Hauptprogramm (Stand 2.3, mit Intrinsic) |
+| `urdf_gui.py` | Hauptprogramm (Stand 2.4: Humble und Jazzy, mit Intrinsic) |
 | `einstellungen.py` | Pfade, Takte, Grenzen des Bahnrekorders |
 | `stil.py` | Farben, Maße der Baumansicht |
 | `matrix.py` | 4×4-Matrizen als Listen |
@@ -361,14 +390,16 @@ bahn_viewer3.py ── eigenständig, liest nur CSV
 | `konvention.py` | Drehkonventionen ZYX, ZYZ, ZXZ für A, B, C (intrinsisch) |
 | `urdf_modell.py` | URDF lesen, ändern, prüfen, speichern |
 | `kinematik.py` | Vorwärtskinematik, Layout des Gelenkbaums |
-| `moveit_konfig.py` | MoveIt-Konfiguration, SRDF-Bau, move_group als Kindprozess |
+| `ros_fassung.py` | ROS-Distribution und MoveIt-Form erkennen (Humble/Jazzy) |
+| `moveit_konfig.py` | MoveIt-Konfiguration, SRDF-Bau, move_group als Kindprozess; Parameterdatei in Humble- oder Jazzy-Form |
 | `bahn.py` | Zustände, Hermite-Interpolation, `TrajectoryPlayer`, `PathRecorder` |
 | `totg_prozess.py` | `TotgProzess`: Rechner als kurzer Kindprozess |
 | `ros_bruecke.py` | `RosBridge`: rclpy, TF, Pilz-Aufrufe (importiert ROS erst in `start()`) |
 | `sequenz.py` | Punktliste lesen, Folge prüfen, Nutzlast für `/plan_sequence_path` |
 | `totg_folge.py` | Auftrag/Antwort für TOTG, Abschnitte, Eckwerte |
 | `intrinsic_folge.py` | Auftrag/Antwort für Intrinsic (LIN und PTP) |
-| `totg_rechner.py` | TOTG aus MoveIt (`AUFTRAG.json ANTWORT.json` oder `--pruefen`) |
+| `totg_rechner.py` | TOTG aus MoveIt, unter Humble über `totg_nachbau.py` (`AUFTRAG.json ANTWORT.json` oder `--pruefen`) |
+| `totg_nachbau.py` | TOTG nach MoveIt 2.12.4 in Python, für Humble; kein ROS, kein NumPy |
 | `intrinsic_lin_rechner.py` | LIN nach Intrinsic Core mit MoveIt-IK (`AUFTRAG.json ANTWORT.json` oder `--pruefen`) |
 | `intrinsic_lin_auftrag.py` | Hilfsskript: macht aus einem TOTG-Auftrag der GUI einen LIN-Auftrag |
 
@@ -384,6 +415,9 @@ Basismodul ändert, erhöht dort `STAND` und trägt den neuen Wert in
 
 - Vorwärts- und Rückwärtskinematik kommen nur aus MoveIt, mit derselben
   Parameterdatei wie move_group. Es gibt keine zweite Implementierung.
+- TOTG kommt aus MoveIt. Nur unter Humble, wo moveit_py es nicht anbietet,
+  rechnet der Nachbau `totg_nachbau.py` – abgeglichen an Bahnen von MoveIt
+  selbst und in Bericht und CSV als solcher benannt.
 - Radius 0 heißt in allen drei Verfahren Genauhalt.
 - MoveIt-Rechnungen mit eigenem rclcpp-Knoten laufen in einem Kindprozess,
   nie im Prozess der Oberfläche.
@@ -419,7 +453,7 @@ flowchart LR
 
     %% ---------- Kindprozesse ----------
     subgraph Kind["Kindprozesse (je Auftrag, /tmp/urdf_gui_totg_*)"]
-        TR["totg_rechner.py<br/>moveit_py · TOTG"]
+        TR["totg_rechner.py<br/>moveit_py · TOTG<br/>(Humble: totg_nachbau)"]
         LR["intrinsic_lin_rechner.py<br/>moveit_py · IK/FK"]
         WR["intrinsic_toppra_wrapper<br/>Intrinsic Core (C++)<br/>Kurve · Abtastung · TOPP-RA"]
     end
@@ -513,7 +547,7 @@ Einzelheiten stehen im Kopfkommentar von `intrinsic_lin_rechner.py`.
 | `TCP_Fahrten/plan_*.csv` | geplante Bahnen. Bei `plan_intrinsic_*` sind die Parameter im Namen kodiert, z. B. `r` Radius, `v` Override, `ga`, `ue` |
 | `bmKinematic.urdf` | Robotermodell |
 | `intrinsic_toppra_wrapper/` | Wrapper: fertiges Programm in `bin/`, Quellen (`BUILD`, `.cc`, `json_klein.h`) und ein Beispielauftrag; gebaut wird nur bei Änderungen, im Baum von Intrinsic Core |
-| `patch_pilz_sampling_time_1.py` | Patch für Pilz 2.12.4: Abtastzeit als ROS-Parameter (`--pruefen`, `--zurueck`) |
+| `patch_pilz_sampling_time_1.py` | Patch für Pilz 2.12.4 (Jazzy) und 2.5.x (Humble): Abtastzeit als ROS-Parameter (`--pruefen`, `--zurueck`) |
 | `URDF_Speicher/` | automatische Sicherungen bearbeiteter URDF-Stände |
 | `Übergabe/Bahnen/` | Punktliste (`bahn_punktliste.txt`) und ausgewählte Intrinsic-Bahnen (`plan_intrinsic_*.csv`) zur Übergabe |
 | `archiv/lin_arbeitsdateien/` | frühere Arbeitsdateien des LIN-Rechners (neue im Projektordner ignoriert `.gitignore`) |
@@ -537,6 +571,10 @@ Alle Tests laufen ohne ROS, ohne Tk und ohne Bildschirm:
 
 ```bash
 python3 test_fassung_2_3.py
+python3 test_fassung_2_4.py           # Humble/Jazzy: Erkennung, Fußzeile, Wahl des TOTG-Wegs
+python3 test_ros_fassung.py           # Erkennung und Humble-Form der Parameterdatei
+python3 test_totg_nachbau.py          # TOTG-Nachbau gegen Handrechnung
+python3 test_totg_nachbau_csv.py      # TOTG-Nachbau gegen Bahnen von MoveIt 2.12.4
 python3 test_intrinsic_folge.py
 python3 test_intrinsic_lin_rechner.py
 python3 test_gui_intrinsic.py

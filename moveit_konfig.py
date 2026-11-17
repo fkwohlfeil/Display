@@ -12,12 +12,16 @@ import signal
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 
+import ros_fassung
 from kinematik import (leaf_links, root_links)
 
 # Muss zu MODUL_STAENDE in urdf_gui.py passen.
 # 2: PLAN_FIELDS ohne goal_position_tol, max_step, jump_threshold.
-STAND = 2
+# 3: Parameterdatei in Humble- oder Jazzy-Form, je nach geladenem MoveIt
+#    (ros_fassung). Die Jazzy-Form ist unveraendert.
+STAND = 3
 
 
 # ==========================================================================
@@ -245,6 +249,28 @@ def build_srdf(robot_name, links, joints, group_name=MOVEIT_GROUP, tip=None):
     return "\n".join(lines) + "\n"
 
 
+def srdf_alle_paare_frei(srdf_xml, urdf_xml):
+    """Die SRDF, dazu disable_collisions fuer jedes Linkpaar der URDF.
+
+    Fuer Humble mit abgeschalteter Kollisionspruefung, siehe
+    MoveItConfig.srdf_wirksam. Vorhandene Eintraege bleiben, wie sie sind;
+    angehaengt wird nur, was fehlt.
+    """
+    links = [link.get("name") for link in ET.fromstring(urdf_xml).findall("link")]
+    vorhanden = {frozenset((d.get("link1"), d.get("link2")))
+                 for d in ET.fromstring(srdf_xml).findall("disable_collisions")}
+    zeilen = []
+    for i, eins in enumerate(links):
+        for zwei in links[i + 1:]:
+            if frozenset((eins, zwei)) not in vorhanden:
+                zeilen.append(f'  <disable_collisions link1="{eins}" '
+                              f'link2="{zwei}" reason="User"/>')
+    ende = srdf_xml.rfind("</robot>")
+    if not zeilen or ende < 0:
+        return srdf_xml
+    return srdf_xml[:ende] + "\n".join(zeilen) + "\n" + srdf_xml[ende:]
+
+
 class MoveItConfig:
     """Alle Werte, die move_group beim Hochfahren liest, plus die pro Auftrag.
 
@@ -333,7 +359,7 @@ class MoveItConfig:
 
     # -- Parameterdatei ----------------------------------------------------
 
-    def limits_yaml(self, indent):
+    def limits_yaml(self, indent, verzoegerung=True):
         pad = " " * indent
         out = []
         for name in sorted(self.limits):
@@ -347,6 +373,15 @@ class MoveItConfig:
                 if value is not None:
                     out.append(f"{pad}  max_{key}: {yaml_scalar(float(value))}")
             # Pilz-Erweiterung. Der Wert ist negativ, das ist dort so gewollt.
+            # Ohne verzoegerung (Humble) fehlt sie ganz: Pilz 2.5 ruft fuer
+            # has_deceleration_limits declare_parameter auf, ohne vorher
+            # nachzusehen. Steht der Wert in der Datei, ist er beim Start
+            # schon deklariert, der Aufruf wirft, und Pilz meldet "Failed
+            # loading deceleration limits" -- je Gelenk. Gelten wuerde er
+            # auch dann nicht; es gilt die Beschleunigung mit umgekehrtem
+            # Vorzeichen (hinweise_fassung sagt es im Protokoll).
+            if not verzoegerung:
+                continue
             value = values.get("deceleration")
             out.append(f"{pad}  has_deceleration_limits: "
                        f"{yaml_scalar(value is not None)}")
@@ -366,30 +401,24 @@ class MoveItConfig:
                    f"{yaml_scalar(bool(self.kdl_position_only))}")
         return out
 
-    def params_yaml(self, urdf_xml, srdf_xml):
+    def params_yaml(self, urdf_xml, srdf_xml, stil=None):
         """Die vollstaendige Parameterdatei fuer move_group.
 
         Die Pfade der Parameter haengen an der MoveIt-Fassung. Sie stehen
         deshalb hier an einer Stelle und nicht verteilt im Programm.
-        """
-        # Zwei Adapter tragen die Kollisionspruefung, je einer auf jeder
-        # Seite: CheckStartStateCollision lehnt den Auftrag vorher ab,
-        # ValidateSolution wirft die fertige Bahn nachher weg. Ein Schalter
-        # fuer beide, sonst ist "aus" nur halb aus.
-        requests = ["default_planning_request_adapters/ResolveConstraintFrames",
-                    "default_planning_request_adapters/ValidateWorkspaceBounds",
-                    "default_planning_request_adapters/CheckStartStateBounds"]
-        if self.check_collisions:
-            requests.append(
-                "default_planning_request_adapters/CheckStartStateCollision")
 
-        adapters = ["default_planning_response_adapters/DisplayMotionPath"]
-        if self.check_collisions:
-            adapters.insert(
-                0, "default_planning_response_adapters/ValidateSolution")
-        if self.use_ruckig:
-            adapters.insert(
-                0, "default_planning_response_adapters/AddRuckigTrajectorySmoothing")
+        stil: ros_fassung.STIL_HUMBLE oder STIL_JAZZY. Ohne Angabe gilt, was
+        ros_fassung fuer diesen Prozess erkannt hat. Die beiden Formen
+        unterscheiden sich in der Pipeline (_pipeline_jazzy,
+        _pipeline_humble), in der Verzoegerung (limits_yaml) und darin, wie
+        "Kollisionspruefung aus" wirkt (srdf_wirksam). Alles andere --
+        Modell, Kinematik, Grenzen, Bahngrenzen, Capabilities -- lesen beide
+        unter denselben Namen.
+        """
+        if stil is None:
+            stil = ros_fassung.aktuell().stil
+        humble = stil == ros_fassung.STIL_HUMBLE
+        srdf_xml = self.srdf_wirksam(urdf_xml, srdf_xml, stil)
 
         lines = [
             "/**:",
@@ -409,26 +438,14 @@ class MoveItConfig:
         lines += [
             "    robot_description_planning:",
             "      joint_limits:",
-            self.limits_yaml(8),
+            self.limits_yaml(8, verzoegerung=not humble),
             "      cartesian_limits:",
         ]
         for key, _label, _unit, _default in CARTESIAN_FIELDS:
             lines.append(f"        {key}: "
                          f"{yaml_scalar(float(self.cartesian[key]))}")
 
-        lines += [
-            "    planning_pipelines: [\"pilz_industrial_motion_planner\"]",
-            "    default_planning_pipeline: pilz_industrial_motion_planner",
-            "    pilz_industrial_motion_planner:",
-            "      planning_plugins:",
-            "        - pilz_industrial_motion_planner/CommandPlanner",
-            "      request_adapters:",
-        ]
-        for adapter in requests:
-            lines.append(f"        - {adapter}")
-        lines.append("      response_adapters:")
-        for adapter in adapters:
-            lines.append(f"        - {adapter}")
+        lines += self._pipeline_humble() if humble else self._pipeline_jazzy()
 
         # Sechs Leerzeichen: die Werte gehoeren unter
         # "pilz_industrial_motion_planner:" und heissen am Knoten damit
@@ -452,6 +469,149 @@ class MoveItConfig:
             "    publish_transforms_updates: true",
         ]
         return "\n".join(lines) + "\n"
+
+    def _pipeline_jazzy(self):
+        """Die Pilz-Pipeline in der Form ab MoveIt 2.9 (Jazzy)."""
+        # Zwei Adapter tragen die Kollisionspruefung, je einer auf jeder
+        # Seite: CheckStartStateCollision lehnt den Auftrag vorher ab,
+        # ValidateSolution wirft die fertige Bahn nachher weg. Ein Schalter
+        # fuer beide, sonst ist "aus" nur halb aus.
+        requests = ["default_planning_request_adapters/ResolveConstraintFrames",
+                    "default_planning_request_adapters/ValidateWorkspaceBounds",
+                    "default_planning_request_adapters/CheckStartStateBounds"]
+        if self.check_collisions:
+            requests.append(
+                "default_planning_request_adapters/CheckStartStateCollision")
+
+        adapters = ["default_planning_response_adapters/DisplayMotionPath"]
+        if self.check_collisions:
+            adapters.insert(
+                0, "default_planning_response_adapters/ValidateSolution")
+        if self.use_ruckig:
+            adapters.insert(
+                0, "default_planning_response_adapters/AddRuckigTrajectorySmoothing")
+
+        lines = [
+            "    planning_pipelines: [\"pilz_industrial_motion_planner\"]",
+            "    default_planning_pipeline: pilz_industrial_motion_planner",
+            "    pilz_industrial_motion_planner:",
+            "      planning_plugins:",
+            "        - pilz_industrial_motion_planner/CommandPlanner",
+            "      request_adapters:",
+        ]
+        for adapter in requests:
+            lines.append(f"        - {adapter}")
+        lines.append("      response_adapters:")
+        for adapter in adapters:
+            lines.append(f"        - {adapter}")
+        return lines
+
+    def _pipeline_humble(self):
+        """Die Pilz-Pipeline in der Form bis MoveIt 2.8 (Humble 2.5).
+
+        Ein Planer als Text, die Adapter als ein Text mit Leerzeichen
+        dazwischen (PlanningPipeline zerlegt ihn mit boost::tokenizer). Es
+        gibt nur Anfrage-Adapter; jeder umhuellt den naechsten. Der erste in
+        der Liste ist der aeusserste und laeuft nach dem Planen als letzter
+        -- Ruckig steht deshalb vorn und glaettet die fertige Bahn, wie unter
+        Jazzy als erster Antwort-Adapter.
+
+        Was es unter Humble nicht als Adapter gibt:
+
+          ValidateSolution und DisplayMotionPath. PlanningPipeline::configure
+          schaltet checkSolutionPaths und displayComputedMotionPlans fest
+          ein; jede Bahn wird geprueft und angezeigt. Abschalten laesst sich
+          die Pruefung nur ueber die Kollisionsmatrix (srdf_wirksam).
+
+          CheckStartStateCollision. Das Gegenstueck FixStartStateCollision
+          prueft nicht nur, es "repariert": liegt der Start in Kollision,
+          wuerfelt es einen Zustand in der Naehe, plant von dort und setzt
+          den echten Start davor -- ein Sprung in der Bahn, den niemand
+          bestellt hat. Es bleibt deshalb weg. Die feste Pruefung der Bahn
+          verwirft dann jede Bahn, die durch eine Kollision fuehrt; nur ein
+          Start, der allein in Kollision liegt, geht durch (die Pipeline
+          nimmt Punkt 0 dort ausdruecklich aus).
+
+        Die Namen der Adapter stehen in planning_request_adapters_plugin_
+        description.xml von moveit_ros_planning 2.5.10.
+        """
+        adapter = []
+        if self.use_ruckig:
+            adapter.append(
+                "default_planner_request_adapters/AddRuckigTrajectorySmoothing")
+        adapter += ["default_planner_request_adapters/ResolveConstraintFrames",
+                    "default_planner_request_adapters/FixWorkspaceBounds",
+                    "default_planner_request_adapters/FixStartStateBounds"]
+        return [
+            "    planning_pipelines: [\"pilz_industrial_motion_planner\"]",
+            "    default_planning_pipeline: pilz_industrial_motion_planner",
+            "    pilz_industrial_motion_planner:",
+            "      planning_plugin: pilz_industrial_motion_planner/CommandPlanner",
+            "      request_adapters: \"" + " ".join(adapter) + "\"",
+            # FixStartStateBounds rueckt einen Start, der bis zu diesem Betrag
+            # ausserhalb der Grenzen liegt, still hinein und setzt den echten
+            # davor (Vorgabe 0,05 rad). 0.0 schaltet das Zurechtruecken ab:
+            # ausserhalb bleibt ausserhalb, und Pilz lehnt den Auftrag ab
+            # (JointsOfStartStateOutOfRange) -- wie CheckStartStateBounds.
+            "      start_state_max_bounds_error: 0.0",
+        ]
+
+    def srdf_wirksam(self, urdf_xml, srdf_xml, stil=None):
+        """Die SRDF, mit der move_group startet.
+
+        In der Jazzy-Form die gebaute, unveraendert. In der Humble-Form
+        ebenso, ausser die Kollisionspruefung ist aus: dort prueft die
+        Pipeline jede fertige Bahn fest (siehe _pipeline_humble), und ohne
+        Adapter laesst sich das nicht abschalten. Aus heisst dort deshalb:
+        alle Linkpaare in der Kollisionsmatrix freigeben. Was die Matrix
+        nicht prueft, meldet auch die feste Pruefung nicht -- das Ergebnis
+        ist dasselbe wie unter Jazzy ohne die beiden Adapter.
+        """
+        if stil is None:
+            stil = ros_fassung.aktuell().stil
+        if stil != ros_fassung.STIL_HUMBLE or self.check_collisions:
+            return srdf_xml
+        return srdf_alle_paare_frei(srdf_xml, urdf_xml)
+
+    def hinweise_fassung(self, stil=None):
+        """Was in der Humble-Form anders wirkt als eingestellt.
+
+        Fuer das Protokoll beim Start von move_group. In der Jazzy-Form leer.
+        """
+        if stil is None:
+            stil = ros_fassung.aktuell().stil
+        if stil != ros_fassung.STIL_HUMBLE:
+            return []
+        hinweise = []
+        abweichend = []
+        for name in sorted(self.limits):
+            werte = self.limits[name]
+            verz, besch = werte.get("deceleration"), werte.get("acceleration")
+            if verz is None:
+                continue
+            if besch is None or abs(float(verz) + float(besch)) > 1e-12:
+                abweichend.append(name)
+        if abweichend:
+            hinweise.append(
+                "Humble: Pilz (MoveIt 2.5) liest keine eigene "
+                "Verzoegerungsgrenze. Gebremst wird mit der "
+                "Beschleunigungsgrenze, nicht mit dem Wert unter dec, fuer "
+                + ", ".join(abweichend) + ".")
+        if not self.check_collisions:
+            hinweise.append(
+                "Humble: move_group prueft jede Bahn fest auf Kollision. "
+                "\"Aus\" gibt deshalb in der SRDF alle Linkpaare frei.")
+        # TRAC-IK steht fuer Jazzy in der Paketquelle, fuer Humble nicht.
+        # Ohne Quellbau findet move_group das Plugin dort nicht.
+        if (self.solver == KINEMATICS_SOLVERS[1]
+                and not ros_fassung.paket_vorhanden(
+                    "trac_ik_kinematics_plugin")):
+            hinweise.append(
+                "Humble: TRAC-IK gibt es dort nicht als Paket, und "
+                "trac_ik_kinematics_plugin ist nicht gesourct. move_group "
+                "laedt den Solver so nicht; im Reiter Kinematik KDL oder LMA "
+                "waehlen oder TRAC-IK aus den Quellen bauen.")
+        return hinweise
 
     # -- Vergleich ---------------------------------------------------------
 
@@ -648,13 +808,14 @@ class MoveItProcess:
             params = os.path.join(self.workdir, "move_group.yaml")
             with open(params, "w", encoding="utf-8") as handle:
                 handle.write(config.params_yaml(urdf_xml, srdf_xml))
-            # Zum Nachsehen, wenn etwas nicht passt. Kostet nichts.
+            # Zum Nachsehen, wenn etwas nicht passt. Kostet nichts. Die SRDF
+            # so, wie sie in der Parameterdatei steht (srdf_wirksam).
             with open(os.path.join(self.workdir, "robot.urdf"), "w",
                       encoding="utf-8") as handle:
                 handle.write(urdf_xml)
             with open(os.path.join(self.workdir, "robot.srdf"), "w",
                       encoding="utf-8") as handle:
-                handle.write(srdf_xml)
+                handle.write(config.srdf_wirksam(urdf_xml, srdf_xml))
         except OSError as exc:
             self.last_error = f"Parameterdatei nicht schreibbar: {exc}"
             return self.last_error

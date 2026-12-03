@@ -6,13 +6,22 @@ Tkinter-Oberfläche für ROS 2 (Humble und Jazzy) und MoveIt: URDF laden und
 bearbeiten, Achsen vorgeben, Vorwärtskinematik rechnen, TF senden, Punktfolgen
 planen, abfahren und als CSV aufzeichnen.
 
-Für Punktfolgen stehen drei Verfahren nebeneinander, damit man sie vergleichen kann:
+Für Punktfolgen stehen vier Verfahren nebeneinander, damit man sie vergleichen kann:
 
 | Verfahren | Rechnung | Ort |
 |---|---|---|
 | **Pilz** | `MotionSequenceRequest` an move_group (mit Überschleifen) | `ros_bruecke.py` |
 | **TOTG** | MoveIt `TimeOptimalTrajectoryGeneration` über moveit_py; unter Humble der Nachbau `totg_nachbau.py` (siehe [Humble und Jazzy](#humble-und-jazzy)) | Kindprozess `totg_rechner.py` |
 | **Intrinsic** | kartesisch linear (LIN) mit Kurve und TOPP-RA aus Intrinsic Core, IK/FK aus MoveIt | Kindprozess `intrinsic_lin_rechner.py` |
+| **COPP** | TOPP3-SOCP, TOPP3-LP oder COPP3-SOCP aus der Crate [copp 0.2.2](https://docs.rs/crate/copp/0.2.2) (Rust): mit **Ruckgrenze** je Achse, Gelenkraum wie TOTG, Ecken mit C3-stetigem Bogen | Kindprozess `copp_rechner.py` → `copp_wrapper` |
+
+Jede geplante Folge lässt sich als CSV speichern und **an ROS 2 weitergeben**:
+als `trajectory_msgs/JointTrajectory`, als `FollowJointTrajectory`-Ziel an einen
+Controller und als `moveit_msgs/DisplayTrajectory` an RViz (Taste
+„An ROS 2...“ im Folgenfenster); über `/joint_states` fährt „Folge fahren“.
+Ohne Oberfläche plant [copp_bahn.py](copp_bahn.py) einen Auftrag mit COPP,
+schreibt die CSV und gibt die Bahn auf denselben Wegen weiter – auch durch
+Abspielen über `/joint_states`.
 
 Aufgezeichnete Bahnen sieht man sich mit dem eigenständigen `bahn_viewer3.py`
 an. Er braucht weder ROS noch die URDF.
@@ -30,6 +39,12 @@ an. Er braucht weder ROS noch die URDF.
   `INTRINSIC_WRAPPER` eingebunden (`docs/Bedienerdokumentation.md`, Abschnitt 2.5).
   Braucht einen Prozessor mit AVX2 und glibc ab 2.29 – also Ubuntu 22.04 oder
   24.04. Selbst bauen mit Bazel nur nach Änderungen am Wrapper (ebenda, Anhang B)
+- Für COPP: der `copp_wrapper` (Rust, Crate `copp` 0.2.2). Er liegt fertig
+  gebaut in [copp_wrapper/bin/](copp_wrapper/bin/) und wird über
+  `COPP_WRAPPER` umgelenkt. Braucht glibc ab 2.34 (Ubuntu 22.04 und 24.04),
+  kein moveit_py. Die Ruckgrenzen kommen aus der Parameterdatei von
+  move_group (Achsgrenzen, Feld `jerk`). Selbst bauen mit `cargo` nur nach
+  Änderungen am Wrapper (`docs/Bedienerdokumentation.md`, Anhang C)
 - Optional für die einstellbare Pilz-Abtastzeit: MoveIt-Overlay mit
   [patch_pilz_sampling_time_1.py](patch_pilz_sampling_time_1.py) (Abschnitt 2.4 ebenda);
   der Patch kennt Pilz 2.12.4 (Jazzy) und 2.5.x (Humble)
@@ -74,12 +89,31 @@ ros2 launch display_launch4.py urdf:=/pfad/robot.urdf
 ros2 launch display_launch4.py rviz:=false           # nur die GUI
 ros2 launch display_launch4.py software_gl:=false    # native GPU; nicht unter WSL
 ros2 launch display_launch4.py intrinsic_wrapper:=/pfad/zum/intrinsic_toppra_wrapper
+ros2 launch display_launch4.py copp_wrapper:=/pfad/zum/copp_wrapper
 ```
 
 Das Launch-Skript wird nicht als Package installiert. Es liegt neben der GUI
-und löst alle Pfade relativ zu sich selbst auf. Den Wrapper reicht es als
-Umgebungsvariable `INTRINSIC_WRAPPER` an die GUI weiter. Wird das GUI-Fenster
-geschlossen, fährt das ganze Launch herunter.
+und löst alle Pfade relativ zu sich selbst auf. Die Wrapper reicht es als
+Umgebungsvariablen `INTRINSIC_WRAPPER` und `COPP_WRAPPER` an die GUI weiter.
+Wird das GUI-Fenster geschlossen, fährt das ganze Launch herunter.
+
+COPP ohne Oberfläche, mit dem Auftrag, den die GUI für jede TOTG- oder
+COPP-Folge unter `/tmp/urdf_gui_totg_*/auftrag.json` ablegt:
+
+```bash
+python3 copp_bahn.py --pruefen                          # Wrapper, Rechner, ROS
+python3 copp_bahn.py planen /tmp/urdf_gui_totg_XXXX/auftrag.json --loeser COPP3-SOCP --w-energie 0.3
+python3 copp_bahn.py planen AUFTRAG.json --ros thema,anzeige    # danach an ROS 2
+python3 copp_bahn.py senden TCP_Fahrten/plan_copp_....csv --ros aktion \
+        --aktion /joint_trajectory_controller/follow_joint_trajectory
+python3 copp_bahn.py senden TCP_Fahrten/plan_totg_....csv --ros gelenke --tempo 0.5
+```
+
+`planen` schreibt nach `TCP_Fahrten/plan_copp_<loeser>_<zeit>.csv` (oder
+`--csv`), im Format des Exports der GUI. Wege für `--ros`: `thema`
+(JointTrajectory), `aktion` (FollowJointTrajectory), `anzeige`
+(DisplayTrajectory) und `gelenke` (Abspielen über `/joint_states`, nicht neben
+laufender GUI). Für `--ros` vorher `setup.bash` sourcen.
 
 Den Bahn-Viewer startet man ohne ROS:
 
@@ -102,6 +136,8 @@ Humble-Form, ab 2.9: Jazzy-Form).
 | Parameterdatei von move_group | `planning_plugins` (Liste), `request_adapters` und `response_adapters` als Listen | `planning_plugin` (Text), `request_adapters` als ein Text, Adapter `default_planner_request_adapters/…`; die Jazzy-Form ist zeichengleich geblieben |
 | TOTG | MoveIt über moveit_py | moveit_py 2.5.10 kennt kein TOTG; es rechnet [totg_nachbau.py](totg_nachbau.py), ein Nachbau von MoveIt 2.12.4 in Python |
 | Intrinsic (IK/FK) | moveit_py | moveit_py, unverändert |
+| COPP | `copp_wrapper` (Rust), kein moveit_py | gleich |
+| An ROS 2 | JointTrajectory, FollowJointTrajectory, DisplayTrajectory | gleich |
 | Pilz-Verzögerung (`dec`) | wirkt | wird von Pilz 2.5 nicht gelesen; gebremst wird mit der Beschleunigungsgrenze (Hinweis im Protokoll) |
 | „Bahn auf Kollisionen prüfen“ aus | beide Adapter entfallen | move_group prüft fest; „aus“ gibt alle Linkpaare in der SRDF frei |
 
@@ -139,12 +175,14 @@ Codeänderung setzen lassen.
 | `rviz_config` | `display2.rviz` | RViz-Konfiguration |
 | `software_gl` | `true` | setzt `LIBGL_ALWAYS_SOFTWARE=1`; unter WSL nötig, auf nativer GPU `false` |
 | `intrinsic_wrapper` | `$INTRINSIC_WRAPPER` oder `~/intrinsic-core/bazel-bin/intrinsic_toppra_wrapper/intrinsic_toppra_wrapper` | Pfad zum gebauten Wrapper |
+| `copp_wrapper` | `$COPP_WRAPPER` oder `copp_wrapper/bin/copp_wrapper` neben dem Skript | Pfad zum gebauten COPP-Wrapper |
 
 **Umgebungsvariablen**
 
 | Variable | Wirkung |
 |---|---|
 | `INTRINSIC_WRAPPER` | Pfad zum Wrapper. Hat Vorrang vor `WRAPPER_STANDARD` in `intrinsic_folge.py` |
+| `COPP_WRAPPER` | Pfad zum COPP-Wrapper. Hat Vorrang vor `WRAPPER_STANDARD` in `copp_folge.py` |
 | `LIBGL_ALWAYS_SOFTWARE` | Software-Rendering für RViz (setzt das Launch über `software_gl`) |
 | `URDF_GUI_URDF` | URDF, wenn beim Start keine angegeben ist (Standard `bmKinematic.urdf` neben den Skripten) |
 | `URDF_GUI_SICHERUNG` | Ablage für Sicherungen der URDF (Standard `URDF_Speicher/`) |
@@ -205,13 +243,33 @@ gilt `DEFAULT_JOINT_VELOCITY` (1.0 rad/s bzw. m/s).
 
 | Feld | Einheit | Verfahren | Standard | Gültig |
 |---|---|---|---|---|
-| `path_tolerance` | rad | TOTG | 0.1 | > 0 … 10 |
-| `resample_dt` | s | TOTG, Intrinsic | 0.01 | 1e‑4 … 1.0 |
+| `path_tolerance` | rad | TOTG, COPP | 0.1 | > 0 … 10 |
+| `resample_dt` | s | TOTG, Intrinsic, COPP | 0.01 | 1e‑4 … 1.0 |
 | `rundung_rot` | rad | Intrinsic | 0.1 | 1e‑6 … π |
 | `gelenk_abtastung` | rad | Intrinsic | 0.05 | 1e‑4 … 1.0 |
 | `ueberschleifen` | rad | Intrinsic | 0.2 | 1e‑5 … π |
 | `v_bahn` (TCP-Geschwindigkeit) | m/s | Intrinsic | leer = keine Grenze | 1e‑4 … 10 |
 | `a_bahn` (TCP-Beschleunigung) | m/s² | Intrinsic | leer = keine Grenze | 1e‑3 … 100 |
+| `COPP Loeser` | – | COPP | TOPP3-SOCP | TOPP3-SOCP, TOPP3-LP, COPP3-SOCP |
+| `stuetzabstand` | rad | COPP | 0.005 | 1e‑4 … 0.5 (je Abschnitt 51 … 2001 Stützstellen) |
+| `w_energie` | – | COPP3-SOCP | 0.1 | 0 … 1000 |
+| `w_ruckvar` | – | COPP3-SOCP | 0 | 0 … 1000 |
+
+Bei COPP ist `path_tolerance` wie bei TOTG die größte Abweichung des
+Überschleifbogens vom Achsziel im Gelenkraum. Die Ruckgrenzen kommen aus
+dem Feld `jerk` der Achsgrenzen (Parameterdatei, Standard 10 × Beschleunigung)
+und werden wie die Beschleunigung mit dem Override skaliert. COPP3 wägt
+Fahrzeit (Gewicht 1) gegen `w_energie` · Energie (Integral der quadrierten,
+mit der Beschleunigungsgrenze normierten Achsbeschleunigung) und
+`w_ruckvar` · Momentvariation ab; 0 und 0 heißt zeitoptimal.
+
+**Fenster „An ROS 2“** (Taste im Folgenfenster, für jede geplante Folge)
+
+| Weg | Standard | Bedeutung |
+|---|---|---|
+| JointTrajectory auf Thema | an, `/urdf_gui/geplante_bahn` | RELIABLE, TRANSIENT_LOCAL, Tiefe 1 |
+| FollowJointTrajectory an Aktion | aus, `/joint_trajectory_controller/follow_joint_trajectory` | Ziel an einen Controller; Ergebnis im Bericht |
+| DisplayTrajectory für RViz | an, `/display_planned_path` | Anzeige „Trajectory“ in RViz (in `display2.rviz` vorhanden, zum Einschalten) |
 
 Der translatorische Verrundungsradius für Intrinsic ist der `radius` der
 Punktliste. Für die ganze Kurve gilt ein einziger Wert über null.
@@ -339,6 +397,35 @@ Die Voreinstellungen der Felder aus Abschnitt 2 stehen ebenfalls hier, als
 | `FK_DIFFERENZ_RAD` | 1e‑4 | Schritt der zentralen Differenzen für die TCP-Ableitungen |
 | `SINGULAER_RELATIV` | 1e‑6 | Schwelle für Singulärwerte (nur für Fehlermeldungen) |
 
+#### `copp_folge.py`, `copp_rechner.py`: COPP
+
+| Ort | Konstante | Standard | Bedeutung |
+|---|---|---|---|
+| `copp_folge.py` | `WRAPPER_STANDARD` | `copp_wrapper/bin/copp_wrapper` | Wrapper, wenn `COPP_WRAPPER` nicht gesetzt ist |
+| `copp_folge.py` | `LOESER_STANDARD` | TOPP3-SOCP | Voreinstellung des Lösers |
+| `copp_folge.py` | `STUETZABSTAND_STANDARD` | 0.005 rad | Voreinstellung `stuetzabstand` (Grenzen `_MIN`/`_MAX` 1e‑4 / 0.5) |
+| `copp_folge.py` | `STUETZSTELLEN_MIN` / `_MAX` | 51 / 2001 | Stützstellen je Abschnitt |
+| `copp_folge.py` | `ITERATIONEN` | 3 | Lösungen je Abschnitt, jede um die vorige linearisiert |
+| `copp_folge.py` | `ENERGIE_STANDARD` / `RUCKVARIATION_STANDARD` | 0.1 / 0 | Voreinstellung der COPP3-Gewichte (`GEWICHT_MAX` 1000) |
+| `copp_folge.py` | `FRIST_S` | 300.0 | Zeitlimit für `copp_rechner.py` |
+| `copp_rechner.py` | `WRAPPER_FRIST_S` | 600.0 | Zeitlimit für den Wrapper bei Aufruf von Hand |
+| `copp_wrapper/src/planung.rs` | `PRUEF_TOLERANZ` / `HINWEIS_SCHWELLE` | 1e‑9 / 1e‑6 (relativ) | Grenzprüfung: Verletzung zählen / Hinweis schreiben |
+| `copp_wrapper/src/planung.rs` | `PRUEF_ANTEILE`, `TEILUNG_MAX`, `PLAUSIBEL_MAX` | 8 Punkte je Intervall, 16, 100 | Prüfung zwischen den Stützstellen, Teilung je Runde, Grenze für ein unbrauchbares Profil |
+| Wrapper-Auftrag | `verfeinerung` `{runden, ziel_rel, max_stuetzstellen}` | 5, 0.005, 20001 | adaptive Verfeinerung (`copp_bahn.py --runden`, `--ziel-rel`) |
+| Wrapper-Auftrag | `stuetzstellen.je_bogen` | 16 | Intervalle je Überschleifbogen im Startgitter |
+| `copp_wrapper/src/bahn.rs` | `UMKEHR_SCHWELLE`, `MIN_STRECKE` | 1e‑6, 1e‑9 | Umkehr bzw. zusammenfallende Wegpunkte (Fehler) |
+
+#### `bahn_uebergabe.py`, `ros_bruecke.py`: An ROS 2
+
+| Ort | Konstante | Standard | Bedeutung |
+|---|---|---|---|
+| `bahn_uebergabe.py` | `THEMA_STANDARD` | `/urdf_gui/geplante_bahn` | Thema der JointTrajectory |
+| `bahn_uebergabe.py` | `AKTION_STANDARD` | `/joint_trajectory_controller/follow_joint_trajectory` | FollowJointTrajectory-Aktion |
+| `bahn_uebergabe.py` | `ANZEIGE_THEMA` / `SRDF_THEMA` | `/display_planned_path` / `/robot_description_semantic` | DisplayTrajectory und das SRDF dazu |
+| `bahn_uebergabe.py` | `ABSPIEL_HZ` | 50 | Takt beim Abspielen über `/joint_states` (`copp_bahn.py`) |
+| `bahn_uebergabe.py` | `AKTION_WARTEN_S` / `AKTION_ZUSCHLAG_S` | 5 / 30 s | `copp_bahn.py`: Suche nach dem Server / Wartezeit über die Bahndauer |
+| `ros_bruecke.py` | `AKTION_SUCHEN_S` | 5 s | GUI: so lange wird der Aktionsserver gesucht |
+
 #### `anzeige.py`, `stil.py`, `bahn_viewer3.py`: Darstellung
 
 | Ort | Konstante | Standard | Bedeutung |
@@ -366,15 +453,18 @@ display_launch4.py
       │
       ├─ Basismodule (Abhängigkeit nur nach vorn, kein Zyklus)
       │    einstellungen → stil → matrix → anzeige → urdf_modell → kinematik
-      │    → ros_fassung → moveit_konfig → bahn → totg_prozess → ros_bruecke
+      │    → ros_fassung → moveit_konfig → bahn → totg_prozess → bahn_uebergabe
+      │    → ros_bruecke
       │
       ├─ Reine Rechnung (kein Tk, kein ROS, kein NumPy)
-      │    konvention, sequenz, totg_folge, intrinsic_folge, totg_nachbau
+      │    konvention, sequenz, totg_folge, intrinsic_folge, copp_folge, totg_nachbau
       │
       └─ Kindprozesse (je Auftrag einer, JSON rein und raus, gestartet über TotgProzess)
            totg_rechner.py
            intrinsic_lin_rechner.py ──> intrinsic_toppra_wrapper (Intrinsic Core)
+           copp_rechner.py ──> copp_wrapper (Rust, Crate copp 0.2.2)
 
+copp_bahn.py ── eigenständig: COPP planen, CSV schreiben, an ROS 2 geben
 bahn_viewer3.py ── eigenständig, liest nur CSV
 ```
 
@@ -382,7 +472,7 @@ bahn_viewer3.py ── eigenständig, liest nur CSV
 
 | Datei | Inhalt |
 |---|---|
-| `urdf_gui.py` | Hauptprogramm (Stand 2.4: Humble und Jazzy, mit Intrinsic) |
+| `urdf_gui.py` | Hauptprogramm (Stand 2.5: Humble und Jazzy, mit Intrinsic und COPP, An ROS 2) |
 | `einstellungen.py` | Pfade, Takte, Grenzen des Bahnrekorders |
 | `stil.py` | Farben, Maße der Baumansicht |
 | `matrix.py` | 4×4-Matrizen als Listen |
@@ -394,7 +484,8 @@ bahn_viewer3.py ── eigenständig, liest nur CSV
 | `moveit_konfig.py` | MoveIt-Konfiguration, SRDF-Bau, move_group als Kindprozess; Parameterdatei in Humble- oder Jazzy-Form |
 | `bahn.py` | Zustände, Hermite-Interpolation, `TrajectoryPlayer`, `PathRecorder` |
 | `totg_prozess.py` | `TotgProzess`: Rechner als kurzer Kindprozess |
-| `ros_bruecke.py` | `RosBridge`: rclpy, TF, Pilz-Aufrufe (importiert ROS erst in `start()`) |
+| `bahn_uebergabe.py` | Bahnen an ROS 2: JointTrajectory, FollowJointTrajectory, DisplayTrajectory, Abspielen über `/joint_states`; CSV und Antworten lesen |
+| `ros_bruecke.py` | `RosBridge`: rclpy, TF, Pilz-Aufrufe, seit Stand 3 Weitergabe an ROS 2 (importiert ROS erst in `start()`) |
 | `sequenz.py` | Punktliste lesen, Folge prüfen, Nutzlast für `/plan_sequence_path` |
 | `totg_folge.py` | Auftrag/Antwort für TOTG, Abschnitte, Eckwerte |
 | `intrinsic_folge.py` | Auftrag/Antwort für Intrinsic (LIN und PTP) |
@@ -402,6 +493,10 @@ bahn_viewer3.py ── eigenständig, liest nur CSV
 | `totg_nachbau.py` | TOTG nach MoveIt 2.12.4 in Python, für Humble; kein ROS, kein NumPy |
 | `intrinsic_lin_rechner.py` | LIN nach Intrinsic Core mit MoveIt-IK (`AUFTRAG.json ANTWORT.json` oder `--pruefen`) |
 | `intrinsic_lin_auftrag.py` | Hilfsskript: macht aus einem TOTG-Auftrag der GUI einen LIN-Auftrag |
+| `copp_folge.py` | Auftrag/Antwort für COPP, Achsgrenzen samt Ruck, CSV-Zeilen |
+| `copp_rechner.py` | COPP-Kindprozess: Wrapper-Auftrag bauen, `copp_wrapper` rufen (`AUFTRAG.json ANTWORT.json` oder `--pruefen`) |
+| `copp_wrapper/` | Rust-Wrapper um die Crate `copp` 0.2.2: Pfad mit C3-Bögen, TOPP3/COPP3, Zeitgesetz, Grenzprüfung; fertig in `bin/` |
+| `copp_bahn.py` | Kommandozeile: COPP planen, CSV schreiben, an ROS 2 geben (`planen`, `senden`, `--pruefen`) |
 
 ### Modulstände
 
@@ -418,7 +513,7 @@ Basismodul ändert, erhöht dort `STAND` und trägt den neuen Wert in
 - TOTG kommt aus MoveIt. Nur unter Humble, wo moveit_py es nicht anbietet,
   rechnet der Nachbau `totg_nachbau.py` – abgeglichen an Bahnen von MoveIt
   selbst und in Bericht und CSV als solcher benannt.
-- Radius 0 heißt in allen drei Verfahren Genauhalt.
+- Radius 0 heißt in allen vier Verfahren Genauhalt.
 - MoveIt-Rechnungen mit eigenem rclcpp-Knoten laufen in einem Kindprozess,
   nie im Prozess der Oberfläche.
 - Nichts wird stillschweigend korrigiert. Abweichungen stehen in der Antwort,
@@ -445,6 +540,8 @@ flowchart LR
         SEQ["sequenz<br/>Liste lesen · Folge prüfen"]
         TF["totg_folge<br/>Auftrag / Antwort"]
         IF["intrinsic_folge<br/>Auftrag / Antwort"]
+        CF["copp_folge<br/>Auftrag / Antwort"]
+        UE["bahn_uebergabe<br/>An ROS 2"]
         PROZ["totg_prozess<br/>Kindprozess starten"]
         PLAYER["bahn.TrajectoryPlayer<br/>Interpolation 20 ms"]
         REC["bahn.PathRecorder<br/>25 Hz"]
@@ -456,12 +553,15 @@ flowchart LR
         TR["totg_rechner.py<br/>moveit_py · TOTG<br/>(Humble: totg_nachbau)"]
         LR["intrinsic_lin_rechner.py<br/>moveit_py · IK/FK"]
         WR["intrinsic_toppra_wrapper<br/>Intrinsic Core (C++)<br/>Kurve · Abtastung · TOPP-RA"]
+        CR["copp_rechner.py<br/>ohne moveit_py"]
+        CW["copp_wrapper<br/>Crate copp (Rust)<br/>C3-Pfad · TOPP3/COPP3"]
     end
 
     %% ---------- ROS ----------
     subgraph ROS["ROS 2"]
         MG["move_group<br/>(Kindprozess der GUI)<br/>Pilz · IK"]
         RVIZ["RViz2"]
+        CTRL["Controller<br/>(FollowJointTrajectory)"]
     end
 
     VIEW["bahn_viewer3.py<br/>3D-Ansicht"]
@@ -487,6 +587,16 @@ flowchart LR
     BR <-->|"/plan_sequence_path<br/>(Pilz)"| MG
     SEQ -->|Nutzlast| TF
     SEQ -->|Nutzlast| IF
+    SEQ -->|Nutzlast| CF
+    CF -->|auftrag.json| PROZ
+    PROZ -->|startet| CR
+    CR <-->|"wrapper_auftrag.json /<br/>wrapper_antwort.json"| CW
+    CR -->|antwort.json| CF
+    CF -->|Trajektorie| PLAYER
+    CF -.->|geplante Bahn| CSV
+    UE -->|"Bahn (Zahlen)"| BR
+    BR -->|"JointTrajectory · DisplayTrajectory"| RVIZ
+    BR <-->|FollowJointTrajectory| CTRL
     TF -->|auftrag.json| PROZ
     IF -->|auftrag.json| PROZ
     PROZ -->|startet| TR
@@ -518,7 +628,7 @@ So liest man das Diagramm:
 Die GUI ist die einzige Quelle für `/tf` und `robot_description`. Feste
 Gelenke gehen bewusst auch über `/tf`, nicht über `/tf_static`. Die
 Kindprozesse lesen dieselbe Parameterdatei wie move_group. Dadurch rechnen
-alle drei Verfahren mit derselben URDF, SRDF und Kinematik.
+alle vier Verfahren mit derselben URDF, SRDF und denselben Achsgrenzen.
 
 ## Ablauf einer Punktfolge
 
@@ -530,8 +640,13 @@ alle drei Verfahren mit derselben URDF, SRDF und Kinematik.
    - **Intrinsic**: `intrinsic_folge.anfrage` → `intrinsic_lin_rechner.py` →
      `intrinsic_folge.antwort_lesen`. Der Rechner ruft den Wrapper in den
      Modi `lin_kurve`, `lin_neuabtastung`, `toppra_proben` und `toppra` auf.
+   - **COPP**: `copp_folge.anfrage` → `copp_rechner.py` → `copp_wrapper` →
+     `copp_folge.antwort_lesen`. Zerlegung wie bei TOTG; die Grenzen samt
+     Ruck stehen im Auftrag.
 3. Abfahren mit `TrajectoryPlayer`. `PathRecorder` schreibt die Bahn mit
-   25 Hz nach `TCP_Fahrten/`.
+   25 Hz nach `TCP_Fahrten/`. „Bahn als CSV...“ schreibt die geplante Folge,
+   „An ROS 2...“ gibt sie als JointTrajectory, FollowJointTrajectory oder
+   DisplayTrajectory weiter.
 4. Auswerten mit `bahn_viewer3.py`.
 
 Grenzen der Intrinsic-Variante: kein Ruck-Limit, keine Kollisionsprüfung,
@@ -539,14 +654,27 @@ nur ein Verrundungsradius für die ganze Kurve, keine CIRC-Bewegung.
 Optional lassen sich TCP-Grenzen setzen (`tcp_v_max`, `tcp_a_max`).
 Einzelheiten stehen im Kopfkommentar von `intrinsic_lin_rechner.py`.
 
+Grenzen der COPP-Variante: keine Kollisionsprüfung, keine kartesischen
+Grenzen, Pfad im Gelenkraum (LIN und CIRC wirken nicht), Punktmasse statt
+Dynamik. Der Löser hält die Achsgrenzen samt Ruck an seinen Stützstellen.
+Der Wrapper prüft danach jedes Intervall auch dazwischen und teilt es, wo
+eine Grenze um mehr als 0,5 % überschritten ist; das wiederholt er bis zu
+fünfmal (adaptive Verfeinerung). Was bleibt, steht mit Achse und Prozentsatz
+im Bericht und in der CSV, korrigiert wird nichts. TOPP3-LP ist nahe den
+Halten numerisch empfindlich; ein unbrauchbares Profil wird abgelehnt, nicht
+abgefahren. TOPP3-SOCP ist die Voreinstellung. Einzelheiten
+stehen im Kopfkommentar von `copp_wrapper/src/main.rs` und in
+`docs/Entwicklerdokumentation.md`.
+
 ## Daten
 
 | Ordner/Datei | Inhalt |
 |---|---|
 | `TCP_Fahrten/bahn_*.csv` | aufgezeichnete Fahrten |
-| `TCP_Fahrten/plan_*.csv` | geplante Bahnen. Bei `plan_intrinsic_*` sind die Parameter im Namen kodiert, z. B. `r` Radius, `v` Override, `ga`, `ue` |
+| `TCP_Fahrten/plan_*.csv` | geplante Bahnen. Bei `plan_intrinsic_*` sind die Parameter im Namen kodiert, z. B. `r` Radius, `v` Override, `ga`, `ue`. `plan_copp_*` kommen aus COPP (GUI oder `copp_bahn.py`) |
 | `bmKinematic.urdf` | Robotermodell |
 | `intrinsic_toppra_wrapper/` | Wrapper: fertiges Programm in `bin/`, Quellen (`BUILD`, `.cc`, `json_klein.h`) und ein Beispielauftrag; gebaut wird nur bei Änderungen, im Baum von Intrinsic Core |
+| `copp_wrapper/` | COPP-Wrapper: fertiges Programm in `bin/`, Quellen (`Cargo.toml`, `Cargo.lock`, `src/*.rs`) und ein Beispielauftrag (`beispiel_auftrag_copp.json`); gebaut wird nur bei Änderungen, mit `cargo` |
 | `patch_pilz_sampling_time_1.py` | Patch für Pilz 2.12.4 (Jazzy) und 2.5.x (Humble): Abtastzeit als ROS-Parameter (`--pruefen`, `--zurueck`) |
 | `URDF_Speicher/` | automatische Sicherungen bearbeiteter URDF-Stände |
 | `Übergabe/Bahnen/` | Punktliste (`bahn_punktliste.txt`) und ausgewählte Intrinsic-Bahnen (`plan_intrinsic_*.csv`) zur Übergabe |
@@ -567,7 +695,9 @@ zum Beispiel:
 
 ## Tests
 
-Alle Tests laufen ohne ROS, ohne Tk und ohne Bildschirm:
+Alle Tests laufen ohne ROS, ohne Tk und ohne Bildschirm – bis auf
+`test_ros_uebergabe.py`, das echte ROS-2-Knoten in einer eigenen
+`ROS_DOMAIN_ID` startet und ohne gesourctes ROS übersprungen wird:
 
 ```bash
 python3 test_fassung_2_3.py
@@ -580,6 +710,14 @@ python3 test_intrinsic_lin_rechner.py
 python3 test_gui_intrinsic.py
 python3 test_moveit_konfig_kdl.py
 python3 test_sequenz_kugeln.py
+python3 test_copp_folge.py            # COPP: Auftrag, Grenzen samt Ruck, Antwort, CSV-Zeilen
+python3 test_copp_rechner.py          # COPP-Rechner, mit dem gebauten Wrapper (alle drei Löser)
+python3 test_gui_copp.py              # COPP und An ROS 2 in der GUI, echte Kette bis zum Bericht
+python3 test_copp_bahn.py             # Kommandozeile, CSV gegen bahn_viewer3 --pruefen
+python3 test_bahn_uebergabe.py        # Punkte, CSV lesen, ROS-Nachrichten
+python3 test_fassung_2_5.py           # Stände und Verdrahtung von 2.5
+source /opt/ros/humble/setup.bash && python3 test_ros_uebergabe.py   # echte Knoten
+(cd copp_wrapper && cargo test --release)   # Rust: Bahn C3, Zeitgesetz, Löser, Verfeinerung
 
 python3 mutation_intrinsic_folge.py   # Mutationsproben: prüft, ob die Tests stark genug sind
 ```

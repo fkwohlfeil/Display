@@ -14,7 +14,10 @@ in der Anleitung werden Beschriftungen der Oberfläche immer wörtlich zitiert.
 |---|---|---|
 | A, B, C | – | Winkel der TCP-Orientierung in Grad: erste, zweite, dritte Drehung der gewählten Drehkonvention |
 | ACM | Allowed Collision Matrix | Linkpaare, die nicht auf Kollision geprüft werden (`disable_collisions` in der SRDF) |
+| C3 | – | dreimal stetig differenzierbar: Lage, Richtung, Krümmung und deren Änderung gehen ohne Sprung ineinander über (Überschleifbogen bei COPP) |
 | CIRC | Circular Motion | Kreisbewegung des Pilz-Planners; braucht einen Hilfspunkt |
+| COPP3 | Convex-Objective Path Parameterization, 3. Ordnung | Time Parameterization mit Ruckgrenzen und konvexem Ziel (Zeit, Energie, Momentvariation); Löser COPP3-SOCP der Crate `copp` |
+| Crate | – | Bibliothek bzw. Paket der Sprache Rust; hier `copp` 0.2.2 von crates.io |
 | CSV | Comma-Separated Values | Textformat der Bahnen (`TCP_Fahrten/`), hier mit `;` getrennt |
 | ESU | Extended Security Updates | verlängerte Sicherheitsupdates für Windows 10 nach Ende des regulären Supports |
 | FK | Forward Kinematics | Lage aller Links aus den Achswerten |
@@ -24,6 +27,7 @@ in der Anleitung werden Beschriftungen der Oberfläche immer wörtlich zitiert.
 | JSON | JavaScript Object Notation | Format von Auftrag und Antwort der Kindprozesse und des Wrappers |
 | KDL | Kinematics and Dynamics Library (Orocos) | Standard-IK-Solver von MoveIt |
 | LIN | Linear Motion | TCP fährt auf einer Geraden im kartesischen Raum |
+| LP | Linear Program | lineares Optimierungsproblem; TOPP3-LP ist die lineare Näherung von TOPP3-SOCP |
 | LMA | Levenberg-Marquardt-Algorithmus | alternativer IK-Solver von MoveIt |
 | PID | Process Identifier | Prozessnummer, Teil des Node-Namens `move_group_gui<PID>_<n>` |
 | PTP | Point-to-Point | alle Achsen fahren synchron ins Ziel; die TCP-Bahn ist nicht vorgegeben |
@@ -32,10 +36,13 @@ in der Anleitung werden Beschriftungen der Oberfläche immer wörtlich zitiert.
 | ROS 2 | Robot Operating System 2 | Middleware; verwendet wird die Distribution Jazzy |
 | rpy | Roll, Pitch, Yaw | Winkel in der URDF (`<origin rpy="…">`), immer ZYX |
 | RViz2 | ROS Visualization | 3D-Anzeige des Roboters |
+| SCP | Sequential Convex Programming | Folge konvexer Probleme, jedes um die vorige Lösung linearisiert; so rechnen TOPP3 und COPP3 (`iterationen`) |
+| SOCP | Second-Order Cone Program | Kegelprogramm; TOPP3-SOCP und COPP3-SOCP löst Clarabel |
 | SRDF | Semantic Robot Description Format | Planning Group, Group States, ACM; wird von der GUI erzeugt |
 | TCP | Tool Center Point | Werkzeugpunkt; hier der Tip-Link bzw. der gewählte Werkzeug-Frame |
 | TF | Transform (Paket `tf2`) | Lagen aller Frames zueinander, Topic `/tf` |
 | TOPP-RA | Time-Optimal Path Parameterization based on Reachability Analysis | Time Parameterization aus Intrinsic Core |
+| TOPP2, TOPP3 | Time-Optimal Path Parameterization, 2. bzw. 3. Ordnung | zeitoptimal unter v- und a-Grenzen (2) bzw. zusätzlich unter Ruckgrenzen (3); TOPP2-RA dient bei COPP als Startlösung |
 | TOTG | Time-Optimal Trajectory Generation | Time Parameterization aus MoveIt |
 | TRAC-IK | – | alternativer IK-Solver (eigenes Plugin) |
 | URDF | Unified Robot Description Format | XML-Modell des Roboters: Links, Joints, Grenzen, Aussehen |
@@ -50,11 +57,13 @@ in der Anleitung werden Beschriftungen der Oberfläche immer wörtlich zitiert.
 | Achsziel | `achsziel`, Zeile `J …` | Ziel in Achswerten statt als Lage; fährt immer PTP mit Radius 0 |
 | Auftrag, Antwort | `auftrag.json`, `antwort.json`, `request_*` | Daten an `RosBridge` oder einen Kindprozess und deren Ergebnis |
 | Blending | Überschleifen, `blend_radius`, `radius=` | Übergang in den nächsten Punkt ohne Halt; Radius 0 heißt Genauhalt |
+| Action | Aktion, `FollowJointTrajectory` | Auftrag mit Rückmeldung im ROS-Graphen: Ziel senden, angenommen/abgelehnt, Ergebnis; so nimmt ein Controller eine Bahn an |
 | Callback | – | Funktion, die bei einem Ereignis aufgerufen wird (Timer, Umschalten der Drehkonvention) |
 | Capability | `capabilities` | Erweiterung von `move_group`, hier `MoveGroupSequenceService` für Punktfolgen |
 | Cartesian Limits | Reiter „Kartesisch“, `cartesian_limits` | Bahngrenzen für LIN und CIRC bei Pilz |
 | Endeffektor | „Mehrere Endeffektoren …“ | Ende der kinematischen Kette, an dem das Werkzeug sitzt |
 | Exception | – | Ausnahmefehler in Python; die Takte fangen sie ab und melden sie |
+| DisplayTrajectory | Anzeige „Trajectory“, `/display_planned_path` | Nachricht von MoveIt, mit der RViz eine geplante Bahn abspielt |
 | Executor | `SingleThreadedExecutor` | arbeitet Timer und Callbacks eines ROS-Nodes ab; hier im eigenen Thread |
 | Frame | – | Koordinatensystem; jeder Link hat eines |
 | Genauhalt | Radius 0 | der Roboter hält im Punkt an |
@@ -68,6 +77,8 @@ in der Anleitung werden Beschriftungen der Oberfläche immer wörtlich zitiert.
 | Joint | Gelenk | verbindet zwei Links: `revolute`, `continuous`, `prismatic`, `fixed` |
 | Joint Limits | Reiter „Achsgrenzen“, `joint_limits` | Grenzen für Geschwindigkeit, Beschleunigung, Verzögerung und Jerk je Achse |
 | Joint Space | Achsraum, Gelenkraum | Raum der Achswerte, im Gegensatz zum kartesischen Raum |
+| JointTrajectory | „An ROS 2“, `/urdf_gui/geplante_bahn` | Standardnachricht für eine Bahn im Achsraum: Achsnamen, je Punkt Zeit, Lagen, Geschwindigkeiten (Beschleunigungen) |
+| Löser | „COPP Loeser“, `loeser` | Rechenverfahren für ein Optimierungsproblem: TOPP3-SOCP, TOPP3-LP, COPP3-SOCP |
 | Kindprozess | `TotgProzess`, `MoveItProcess` | eigener Prozess, den die GUI startet und beendet |
 | Kopplung | `<mimic>`, „KOPPLUNG“ | Achse folgt einer anderen: Faktor · Führung + Versatz |
 | Lage | „TCP-LAGE“, `lage` | Pose: Position (X, Y, Z) und Orientierung (A, B, C) |
@@ -97,6 +108,7 @@ in der Anleitung werden Beschriftungen der Oberfläche immer wörtlich zitiert.
 | Stand | `STAND`, `MODUL_STAENDE` | Versionsnummer einer Datei bzw. einer Schnittstelle |
 | State Machine | Ablaufsteuerung, `STATE_*`, `_set_state` | Zustände `BEREIT`, `IK`, `PLANEN`, `FOLGE IK`, `FOLGE`, `FAHREN`, `BREMSEN`, `FEHLER` |
 | Stützpunkt | `points`, `punkte` | Punkt einer Trajektorie: Zeit, Achswerte, Geschwindigkeiten |
+| Stützstelle | `stuetzstellen`, „stuetzabstand“ | Stelle auf dem Pfad (Wert von s), an der der Löser von COPP die Grenzen einhält; nicht zu verwechseln mit dem Stützpunkt der fertigen Bahn |
 | Tag | Auftragsnummer, `tag` | Nummer, an der die GUI die Antwort zu ihrem Auftrag erkennt |
 | Teilbahn, Abschnitt | `teilbahnen`, `abschnitte` | Stück einer Folge zwischen zwei Halten |
 | Thread | – | Ausführungsstrang innerhalb eines Prozesses |
@@ -110,5 +122,6 @@ in der Anleitung werden Beschriftungen der Oberfläche immer wörtlich zitiert.
 | Verrundung | `rundung_translation_m`, `rundung_rot` | kartesische Eckenrundung bei Intrinsic |
 | Wall-Clock-Zeit | Wanduhr, `wall_drift` | tatsächlich vergangene Zeit, im Gegensatz zur Bahnzeit aus den Takten |
 | Watchdog | `_hold_watch`, `_moveit_watch`, `_tf_watchdog` | prüft zyklisch einen Zustand und greift ein, wenn er nicht stimmt |
-| Wrapper | `intrinsic_toppra_wrapper` | eigenes C++-Programm, das Funktionen von Intrinsic Core über JSON aufrufbar macht |
+| Wrapper | `intrinsic_toppra_wrapper`, `copp_wrapper` | eigenes Programm, das eine fremde Bibliothek über JSON aufrufbar macht: Intrinsic Core (C++) bzw. die Crate `copp` (Rust) |
+| Zeitgesetz | `zeitgesetz.rs`, s(t) | wie der Pfadparameter s mit der Zeit fortschreitet; aus ihm folgen Geschwindigkeit, Beschleunigung und Ruck jeder Achse |
 | Zielraum | „Achsraum“, „Kartesisch (IK)“ | Art, in der im Fahrfenster das Ziel vorgegeben wird |

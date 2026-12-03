@@ -88,6 +88,34 @@ Visualization Manager:
       Reference Frame: <base_link>
       Radius: 0.01 
       Length: 5
+    # Seit GUI 2.5: geplante Bahnen aus 'An ROS 2' (moveit_msgs/
+    # DisplayTrajectory). Ausgeschaltet, weil das MoveIt-Plugin beim
+    # Einschalten bis zu 10 s auf robot_description_semantic wartet -- die
+    # GUI sendet das SRDF erst mit der ersten Bahn. Bei Bedarf in RViz
+    # anhaken.
+    - Class: moveit_rviz_plugin/Trajectory
+      Name: Trajectory
+      Enabled: false
+      Value: false
+      Color Enabled: false
+      Interrupt Display: false
+      Links:
+        All Links Enabled: true
+        Expand Joint Details: false
+        Expand Link Details: false
+        Expand Tree: false
+        Link Tree Style: Links in Alphabetic Order
+      Loop Animation: false
+      Robot Alpha: 0.5
+      Robot Color: 150; 50; 150
+      Robot Description: robot_description
+      Show Robot Collision: false
+      Show Robot Visual: true
+      Show Trail: true
+      State Display Time: REALTIME
+      Trail Step Size: 5
+      Trajectory Topic: /display_planned_path
+      Use Sim Time: false
       
   Tools:
     - Class: rviz_default_plugins/Interact

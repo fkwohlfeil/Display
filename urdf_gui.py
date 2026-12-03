@@ -1,6 +1,46 @@
 #!/usr/bin/env python3
 """URDF anzeigen, Achsen vorgeben, Vorwaertskinematik rechnen, TF senden.
 
+2.5 stellt der Punktfolge COPP als viertes Verfahren zur Seite und gibt
+geplante Bahnen an ROS 2 weiter.
+
+    COPP. TOPP3 und COPP3 aus der Crate copp 0.2.2 (Rust, MIT,
+    github.com/TOPP-THU/copp): zeitoptimal bzw. mit konvexem Ziel, und als
+    erstes Verfahren hier mit Ruckgrenzen je Achse. Gerechnet wird im
+    eigenen Wrapper copp_wrapper (Rust, fertig gebaut in copp_wrapper/bin/,
+    COPP_WRAPPER geht vor), gerufen von copp_rechner.py als Kindprozess
+    ueber TotgProzess -- dasselbe Muster wie Intrinsic. Den Auftrag baut
+    copp_folge.anfrage aus derselben Nutzlast und mit derselben Zerlegung
+    wie bei TOTG (Genauhalt, Umkehr, zu dichte Punkte). Der Pfad sind
+    Geraden im Gelenkraum; an jeder verschliffenen Ecke liegt ein C3-
+    stetiger Bogen (Bezier 7. Grades), path_tolerance ist wie bei TOTG die
+    groesste Abweichung vom Achsziel. Die Ruckgrenzen kommen aus der
+    Parameterdatei (max_jerk), mal Beschleunigungs-Override.
+
+    Felder: Loeser (TOPP3-SOCP, TOPP3-LP, COPP3-SOCP), path_tolerance und
+    resample_dt (mit TOTG geteilt), stuetzabstand (Abstand der
+    Stuetzstellen des Loesers), w_energie und w_ruckvar (Gewichte von
+    Energie und Momentvariation gegen die Zeit, nur COPP3). Ueberlappende
+    Ueberschleifkugeln sind wie bei Intrinsic ein Hinweis, kein Fehler:
+    COPP liest vom Radius nur, ob er null ist. Die Grenzen werden an den
+    Stuetzstellen und an der Abtastung nachgeprueft; was darueber liegt,
+    steht im Bericht und in der CSV.
+
+    An ROS 2. Neue Taste im Folgenfenster: die geplante Folge -- jedes
+    Verfahren -- geht als trajectory_msgs/JointTrajectory auf ein Thema,
+    als control_msgs FollowJointTrajectory an einen Controller und/oder als
+    moveit_msgs/DisplayTrajectory an RViz (bahn_uebergabe, RosBridge
+    Stand 3). Ueber /joint_states faehrt wie bisher 'Folge fahren'.
+
+    Ohne Oberflaeche: copp_bahn.py plant einen Auftrag (auch den TOTG-
+    Auftrag, den die Oberflaeche ablegt), schreibt die CSV im Format des
+    Exports und gibt die Bahn auf denselben Wegen weiter, dazu Abspielen
+    ueber /joint_states.
+
+    Export. Eine geplante Folge mit mehr als RECORD_MAX_POINTS Punkten
+    verlor beim CSV-Export still ihren Anfang (Ringpuffer des Rekorders).
+    Der Export legt den Puffer jetzt so gross an wie die Folge.
+
 2.4 laeuft unter ROS 2 Humble und Jazzy.
 
     Welche Distribution laeuft, erkennt ros_fassung.py beim Start aus der
@@ -102,6 +142,7 @@ Oberflaeche ist, liegt jetzt in eigenen Modulen neben dieser Datei:
     moveit_konfig   MoveItConfig, SRDF, MoveItProcess
     bahn            Zustaende, hermite, TrajectoryPlayer, PathRecorder
     totg_prozess    TotgProzess
+    bahn_uebergabe  Bahnen an ROS 2 weitergeben (seit 2.5)
     ros_bruecke     RosBridge
 
     Verschoben wird zeilengleich. Kein Ausdruck ist umgeschrieben, keine
@@ -1259,6 +1300,16 @@ if getattr(intrinsic_folge, "STAND", 0) != 1:
              "noetig). intrinsic_folge.py, intrinsic_lin_rechner.py und "
              "intrinsic_lin_auftrag.py neben der GUI erneuern.")
 
+# Seit 2.5. Die COPP-Variante (TOPP3/COPP3 aus der Crate copp): Auftrag
+# bauen, Antwort lesen. Ohne Tkinter, ROS und NumPy; gerechnet wird in
+# copp_rechner.py und im copp_wrapper (Rust).
+import copp_folge
+
+if getattr(copp_folge, "STAND", 0) != 1:
+    sys.exit("copp_folge.py passt nicht zu dieser Fassung (Stand 1 noetig). "
+             "copp_folge.py, copp_rechner.py und copp_wrapper/ neben der GUI "
+             "erneuern.")
+
 from datetime import datetime
 from tkinter import ttk, filedialog, messagebox
 
@@ -1276,6 +1327,7 @@ import ros_fassung
 import moveit_konfig
 import bahn
 import totg_prozess
+import bahn_uebergabe
 import ros_bruecke
 
 MODUL_STAENDE = {
@@ -1289,7 +1341,8 @@ MODUL_STAENDE = {
     moveit_konfig: 3,
     bahn: 1,
     totg_prozess: 2,
-    ros_bruecke: 2,
+    bahn_uebergabe: 1,
+    ros_bruecke: 3,
 }
 
 
@@ -1709,6 +1762,13 @@ class UrdfViewer(tk.Tk):
         #  tcp_v_max oder None, tcp_a_max oder None)
         self.seq_intrinsic_parameter = None
         self.seq_intrinsic_auftrag = None
+        # Seit 2.5. Derselbe Kindprozess, dritter Rechner.
+        self.copp = TotgProzess(rechner=copp_folge.RECHNER)
+        # (loeser, path_tolerance, resample_dt, stuetzabstand, w_energie,
+        #  w_ruckvar), eingefroren vor der IK-Kette
+        self.seq_copp_parameter = None
+        self.seq_copp_auftrag = None
+        self.uebergabe_window = None                   # Fenster 'An ROS 2'
         self.plan_hold_start = None                    # Achsstand beim Planen
         self.plan_hold_goal = None
         self.params_status_label = None
@@ -1741,6 +1801,22 @@ class UrdfViewer(tk.Tk):
         # Bahngrenzen des Tip-Links bei Intrinsic, leer: keine.
         self.seq_tcp_v_var = tk.StringVar(value="")     # m/s
         self.seq_tcp_a_var = tk.StringVar(value="")     # m/s^2
+        # Seit 2.5: COPP. path_tolerance und resample_dt teilt es mit TOTG.
+        self.seq_loeser_var = tk.StringVar(value=copp_folge.LOESER_STANDARD)
+        self.seq_stuetz_var = tk.StringVar(
+            value=f"{copp_folge.STUETZABSTAND_STANDARD:g}")
+        self.seq_energie_var = tk.StringVar(
+            value=f"{copp_folge.ENERGIE_STANDARD:g}")
+        self.seq_ruckvar_var = tk.StringVar(
+            value=f"{copp_folge.RUCKVARIATION_STANDARD:g}")
+        # Seit 2.5: Weitergabe der geplanten Folge an ROS 2.
+        self.uebergabe_thema_an = tk.BooleanVar(value=True)
+        self.uebergabe_thema_var = tk.StringVar(
+            value=bahn_uebergabe.THEMA_STANDARD)
+        self.uebergabe_aktion_an = tk.BooleanVar(value=False)
+        self.uebergabe_aktion_var = tk.StringVar(
+            value=bahn_uebergabe.AKTION_STANDARD)
+        self.uebergabe_anzeige_an = tk.BooleanVar(value=True)
         self.session_var = tk.StringVar(value="Session  00:00:00:000")
         self.refresh_var = tk.StringVar(value="Last Refresh  --")
         self.edit_joint_var = tk.StringVar(value="")
@@ -4788,14 +4864,17 @@ class UrdfViewer(tk.Tk):
                       f"{gesamt} ({why})", "warn")
             return
         if self.state == STATE_SEQUENCE and (self.totg.laeuft
-                                             or self.intrinsic.laeuft):
+                                             or self.intrinsic.laeuft
+                                             or self.copp.laeuft):
             # Seit 3.6. Anders als /plan_sequence_path laeuft TOTG in einem
             # eigenen Prozess, und den kann man beenden. Eine Rechnung, auf
             # die niemand mehr wartet, braucht keine Minute Prozessorzeit.
-            # Seit 2.2 ebenso Intrinsic.
-            name = ("Intrinsic" if self.intrinsic.laeuft else "TOTG")
+            # Seit 2.2 ebenso Intrinsic, seit 2.5 COPP.
+            name = ("Intrinsic" if self.intrinsic.laeuft
+                    else "COPP" if self.copp.laeuft else "TOTG")
             self.totg.abbrechen()
             self.intrinsic.abbrechen()
+            self.copp.abbrechen()
             self.seq_started = None
             self._job_drop()
             self._seq_ik_reset()
@@ -6928,6 +7007,9 @@ class UrdfViewer(tk.Tk):
         self.seq_drive_button.pack(side="left", padx=(8, 0))
         ttk.Button(fuss, text="Bahn als CSV...", command=self._seq_export,
                    width=16).pack(side="left", padx=(8, 0))
+        # Seit 2.5. Wie die CSV-Taste immer scharf; was fehlt, sagt sie.
+        ttk.Button(fuss, text="An ROS 2...", command=self._uebergabe_fenster,
+                   width=16).pack(side="left", padx=(8, 0))
         ttk.Button(fuss, text="Schliessen", command=self._close_sequence,
                    width=16).pack(side="right")
 
@@ -6936,7 +7018,8 @@ class UrdfViewer(tk.Tk):
                         "Grenzen und die Ueberschleifradien.\n", "info")
 
     def _seq_build_verfahren(self, window, row):
-        """Zeile ueber den Tasten: Pilz, TOTG oder Intrinsic, dazu die Felder.
+        """Zeile ueber den Tasten: Pilz, TOTG, Intrinsic oder COPP, dazu die
+        Felder. Seit 2.5 zwei Zeilen: die zweite traegt die Felder von COPP.
 
         Die Felder stehen immer da und sind nur scharf, wenn das gewaehlte
         Verfahren sie liest (seit 2.2: resample_dt bei TOTG und Intrinsic,
@@ -6945,12 +7028,17 @@ class UrdfViewer(tk.Tk):
         darunter -- und wer zwischen zwei Messungen umschaltet, soll nicht
         jedes Mal neu suchen muessen.
         """
-        zeile = ttk.Frame(window, padding=(PAD, 0, PAD, PAD))
-        zeile.grid(row=row, column=0, columnspan=2, sticky="ew")
+        rahmen = ttk.Frame(window, padding=(PAD, 0, PAD, PAD))
+        rahmen.grid(row=row, column=0, columnspan=2, sticky="ew")
+        zeile = ttk.Frame(rahmen)
+        zeile.pack(side="top", fill="x")
+        unten = ttk.Frame(rahmen)
+        unten.pack(side="top", fill="x", pady=(6, 0))
         ttk.Label(zeile, text="Verfahren").pack(side="left")
         box = ttk.Combobox(zeile, textvariable=self.seq_verfahren_var,
                            values=list(totg_folge.VERFAHREN)
-                           + [intrinsic_folge.VERFAHREN_INTRINSIC],
+                           + [intrinsic_folge.VERFAHREN_INTRINSIC]
+                           + [copp_folge.VERFAHREN_COPP],
                            state="readonly", width=9)
         box.pack(side="left", padx=(8, 18))
         box.bind("<<ComboboxSelected>>", self._seq_verfahren_changed)
@@ -6960,10 +7048,13 @@ class UrdfViewer(tk.Tk):
         # Felder: resample_dt gehoert zu zweien.
         totg = totg_folge.VERFAHREN_TOTG
         intr = intrinsic_folge.VERFAHREN_INTRINSIC
+        copp = copp_folge.VERFAHREN_COPP
         self.seq_totg_widgets = []
         for text, variable, einheit, verfahren in (
-                ("path_tolerance", self.seq_tol_var, "rad", (totg,)),
-                ("resample_dt", self.seq_dt_var, "s", (totg, intr)),
+                # Seit 2.5 auch COPP: dieselbe Bedeutung, groesste
+                # Abweichung des Bogens vom Achsziel im Gelenkraum.
+                ("path_tolerance", self.seq_tol_var, "rad", (totg, copp)),
+                ("resample_dt", self.seq_dt_var, "s", (totg, intr, copp)),
                 ("rundung_rot", self.seq_rot_var, "rad", (intr,)),
                 # Gelenkraum-Glaettung einer verschliffenen LIN-Folge. Zu
                 # grob, und kurze Ecken der Liste verschwinden.
@@ -6992,6 +7083,36 @@ class UrdfViewer(tk.Tk):
                        "Beschleunigung des Tips (leer: keine Grenze).",
                   style="Muted.TLabel", wraplength=DRIVE_WRAP).pack(
                       side="left")
+
+        # Seit 2.5: COPP. Der Loeser ist eine Auswahl, kein Zahlenfeld.
+        ttk.Label(unten, text="COPP Loeser").pack(side="left")
+        loeser = ttk.Combobox(unten, textvariable=self.seq_loeser_var,
+                              values=list(copp_folge.LOESER),
+                              state="readonly", width=12)
+        loeser.pack(side="left", padx=(6, 14))
+        self.seq_totg_widgets.append((loeser, (copp,)))
+        for text, variable, einheit in (
+                ("stuetzabstand", self.seq_stuetz_var, "rad"),
+                ("w_energie", self.seq_energie_var, ""),
+                ("w_ruckvar", self.seq_ruckvar_var, "")):
+            ttk.Label(unten, text=text).pack(side="left")
+            feld = self._entry(unten, width=8)
+            feld.configure(textvariable=variable)
+            feld.pack(side="left", padx=(6, 4))
+            ttk.Label(unten, text=einheit, style="Muted.TLabel").pack(
+                side="left", padx=(0, 14))
+            self.seq_totg_widgets.append((feld, (copp,)))
+        ttk.Label(unten,
+                  text="COPP: TOPP3/COPP3 aus der Crate copp, mit Ruckgrenze "
+                       "(max_jerk aus der Parameterdatei, mal Override "
+                       "Beschleunigung). Gelenkraum wie TOTG, Ecken mit "
+                       "C3-Bogen, path_tolerance ist die groesste "
+                       "Abweichung. stuetzabstand: Abstand der Stuetzstellen "
+                       "des Loesers. w_energie und w_ruckvar gewichten bei "
+                       "COPP3-SOCP Energie und Momentvariation gegen die "
+                       "Zeit (0: rein zeitoptimal).",
+                  style="Muted.TLabel", wraplength=DRIVE_WRAP).pack(
+                      side="left")
         self._seq_totg_felder()
 
     def _seq_totg_felder(self):
@@ -7002,7 +7123,12 @@ class UrdfViewer(tk.Tk):
         for feld, verfahren in self.seq_totg_widgets:
             if feld.winfo_exists():
                 scharf = frei and gewaehlt in verfahren
-                feld.configure(state="normal" if scharf else "disabled")
+                # Eine Auswahl (seit 2.5: Loeser) bleibt nur lesbar; "normal"
+                # machte sie zum Textfeld. Erkannt an current(), das nur
+                # die Combobox hat -- ohne ttk, damit die Methode auch
+                # herausgeloest (test_gui_intrinsic) laeuft.
+                offen = "readonly" if hasattr(feld, "current") else "normal"
+                feld.configure(state=offen if scharf else "disabled")
 
     def _seq_verfahren_changed(self, _event=None):
         """Umschalten verwirft die Fahrbereitschaft, nicht die Punkte.
@@ -7103,6 +7229,50 @@ class UrdfViewer(tk.Tk):
             intrinsic_folge.bahngrenze_lesen(self.seq_tcp_a_var.get()))
         return True
 
+    def _seq_copp_bereit(self):
+        """Vorpruefung fuer COPP, bevor die IK-Kette laeuft (seit 2.5).
+
+        Wie _seq_intrinsic_bereit: was ohne Rechnung feststeht, faellt vor
+        der ersten IK-Anfrage auf -- auch ein fehlender Wrapper.
+        """
+        befunde = copp_folge.pruefe_parameter(
+            self.seq_loeser_var.get(), self.seq_tol_var.get(),
+            self.seq_dt_var.get(), self.seq_stuetz_var.get(),
+            self.seq_energie_var.get(), self.seq_ruckvar_var.get())
+        if befunde:
+            for befund in befunde:
+                self._seq_write(befund.text, "error")
+                self._log(befund.text, "error")
+            return False
+        if self._seq_params_datei() is None:
+            self._log("COPP braucht die Parameterdatei des laufenden "
+                      "move_group: dort stehen die Achsgrenzen samt Ruck. "
+                      "Die gibt es nur, wenn move_group aus dem "
+                      "Parameterfenster gestartet wurde und zum Modell "
+                      "passt.", "error")
+            return False
+        wrapper = copp_folge.wrapper_pfad()
+        if not (os.path.isfile(wrapper) and os.access(wrapper, os.X_OK)):
+            text = (f"copp_wrapper nicht ausfuehrbar: {wrapper}. Er liegt "
+                    f"fertig gebaut in copp_wrapper/bin/ (Ausfuehrrecht: "
+                    f"chmod +x) oder wird ueber COPP_WRAPPER gesetzt.")
+            self._seq_write(text, "error")
+            self._log(text, "error")
+            return False
+        if not os.path.isfile(copp_folge.RECHNER):
+            self._log(f"{copp_folge.RECHNER} fehlt. Er gehoert neben diese "
+                      f"Datei, mit copp_folge.py.", "error")
+            return False
+        if self.copp.laeuft:
+            self._log("copp_rechner rechnet noch", "error")
+            return False
+        self.seq_copp_parameter = (
+            self.seq_loeser_var.get(), float(self.seq_tol_var.get()),
+            float(self.seq_dt_var.get()), float(self.seq_stuetz_var.get()),
+            float(self.seq_energie_var.get()),
+            float(self.seq_ruckvar_var.get()))
+        return True
+
     def _close_sequence(self):
         window = self.seq_window
         self.seq_window = None
@@ -7200,9 +7370,11 @@ class UrdfViewer(tk.Tk):
         schritte = folge.aufloesen()
         # Ueberlappende Ueberschleifkugeln lehnt nur Pilz ab. Intrinsic
         # kappt den Radius selbst (kartesisch auf die halbe, im Gelenkraum
-        # auf ein Drittel der Strecke) -- dort ist es ein Hinweis.
+        # auf ein Drittel der Strecke) -- dort ist es ein Hinweis. Seit 2.5
+        # ebenso bei COPP: es liest vom Radius nur, ob er null ist.
         kugeln = (self.seq_verfahren_var.get()
-                  != intrinsic_folge.VERFAHREN_INTRINSIC)
+                  not in (intrinsic_folge.VERFAHREN_INTRINSIC,
+                          copp_folge.VERFAHREN_COPP))
         befunde = folge.pruefe(schritte, kugeln_pruefen=kugeln)
 
         modal = self._seq_modal()
@@ -7442,6 +7614,9 @@ class UrdfViewer(tk.Tk):
             return
         if (verfahren == intrinsic_folge.VERFAHREN_INTRINSIC
                 and not self._seq_intrinsic_bereit()):
+            return
+        if (verfahren == copp_folge.VERFAHREN_COPP
+                and not self._seq_copp_bereit()):
             return
 
         folge = self._seq_read()
@@ -7695,7 +7870,8 @@ class UrdfViewer(tk.Tk):
                 # Dieselbe Regel wie in _seq_read, sonst scheitert eine
                 # Intrinsic-Folge mit grossem Radius erst hier.
                 kugeln_pruefen=(self.seq_verfahren_geplant
-                                != intrinsic_folge.VERFAHREN_INTRINSIC))
+                                not in (intrinsic_folge.VERFAHREN_INTRINSIC,
+                                        copp_folge.VERFAHREN_COPP)))
         except ValueError as exc:
             self._job_drop()
             self._set_state(STATE_ERROR, "Folge")
@@ -7723,6 +7899,9 @@ class UrdfViewer(tk.Tk):
             return
         if self.seq_verfahren_geplant == intrinsic_folge.VERFAHREN_INTRINSIC:
             self._intrinsic_send(payload)
+            return
+        if self.seq_verfahren_geplant == copp_folge.VERFAHREN_COPP:
+            self._copp_send(payload)
             return
 
         self.seq_started = time.monotonic()
@@ -7951,6 +8130,112 @@ class UrdfViewer(tk.Tk):
                             error=self._intrinsic_meldung(ergebnis["error"]))
         self._on_sequence_result(ergebnis)
 
+    @staticmethod
+    def _copp_meldung(text):
+        """Wie _intrinsic_meldung: TotgProzess nennt totg_rechner."""
+        return (str(text).replace("totg_rechner", "copp_rechner")
+                .replace("fuer TOTG", "fuer COPP"))
+
+    def _copp_send(self, payload):
+        """Die aufgeloeste Folge an copp_rechner geben (seit 2.5).
+
+        Dieselbe Nutzlast wie fuer Pilz, TOTG und Intrinsic.
+        copp_folge.anfrage zerlegt sie wie TOTG (Genauhalt, Umkehr) und liest
+        die Achsgrenzen samt Ruck aus der Parameterdatei von move_group.
+        """
+        gelenke = [j for j in self.joints
+                   if j["type"] != "fixed" and j["mimic"] is None]
+        (loeser, toleranz, takt, stuetz, energie,
+         ruckvar) = self.seq_copp_parameter
+        auftrag, befunde = copp_folge.anfrage(
+            payload,
+            [j["name"] for j in gelenke],
+            [is_rotational(j) for j in gelenke],
+            self._seq_params_datei(),
+            loeser=loeser,
+            path_tolerance=toleranz,
+            resample_dt=takt,
+            stuetzabstand=stuetz,
+            energie=energie,
+            ruckvariation=ruckvar)
+        self._seq_write("")
+        for befund in befunde:
+            stufe = {sequenz.FEHLER: "error",
+                     sequenz.WARNUNG: "warn"}.get(befund.stufe, "info")
+            self._seq_write(befund.text, stufe)
+
+        fehler = None
+        if auftrag is None:
+            fehler = "Die Folge ist so fuer COPP nicht tragfaehig."
+        else:
+            fehler = self.copp.starten(auftrag, payload.get("tag"),
+                                       frist=copp_folge.FRIST_S)
+            if fehler:
+                fehler = self._copp_meldung(fehler)
+        if fehler:
+            self._job_drop()
+            self._set_state(STATE_ERROR, "Folge")
+            self._log(f"Keine COPP-Folge: {fehler}", "error")
+            self._seq_write(fehler, "error")
+            self._seq_ik_reset()
+            return
+
+        self.seq_copp_auftrag = auftrag
+        self.seq_started = time.monotonic()
+        self._set_state(STATE_SEQUENCE,
+                        f"COPP {len(auftrag['wegpunkte'])} Wegpunkte")
+        ziele = auftrag.get("ziele") or {}
+        self._seq_write(
+            f"Alle Punkte aufgeloest. {len(auftrag['wegpunkte'])} Wegpunkte "
+            f"samt Start in {len(auftrag['abschnitte'])} Abschnitt(en) an "
+            f"copp_rechner: {loeser}, path_tolerance "
+            f"{auftrag['path_tolerance']:g} rad, stuetzabstand "
+            f"{auftrag['stuetzabstand_rad']:g} rad, resample_dt "
+            f"{auftrag['resample_dt']:g} s, Override "
+            f"{auftrag['velocity_scaling'] * 100:g} % / "
+            f"{auftrag['acceleration_scaling'] * 100:g} % (Ruck wie "
+            f"Beschleunigung)"
+            + (f", Gewichte Zeit {float(ziele.get('zeit', 1.0)):g}, Energie "
+               f"{float(ziele.get('energie', 0.0)):g}, Momentvariation "
+               f"{float(ziele.get('ruckvariation', 0.0)):g}"
+               if auftrag.get("loeser") == "copp3_socp" else "")
+            + ". Kein MoveItPy; gerechnet wird im copp_wrapper.", "ok")
+
+    def _copp_poll(self):
+        """Im Fusszeilentakt: ist die COPP-Antwort da? Wie _intrinsic_poll."""
+        if not self.copp.laeuft:
+            return
+        if (self.state != STATE_SEQUENCE
+                or self.seq_verfahren_geplant != copp_folge.VERFAHREN_COPP):
+            self.copp.abbrechen()
+            self._log("copp_rechner beendet: auf die Antwort wartet "
+                      "niemand mehr", "warn")
+            return
+        ergebnis = self.copp.abfragen()
+        if ergebnis is None:
+            return
+        if "text" in ergebnis:
+            auftrag = self.seq_copp_auftrag or {}
+            try:
+                gelesen = copp_folge.antwort_lesen(
+                    ergebnis["text"], auftrag.get("gelenke", []))
+            except ValueError as exc:
+                ergebnis = {"tag": ergebnis["tag"], "error": f"COPP: {exc}"}
+            else:
+                gelesen["tag"] = ergebnis["tag"]
+                name, betrag = totg_folge.endabweichung(gelesen["points"],
+                                                        auftrag)
+                gelesen["copp"]["endabweichung"] = betrag
+                if betrag > FOLGE_START_TOL:
+                    self._log(f"COPP endet {betrag:.6f} neben dem letzten "
+                              f"Achsziel, groesste Abweichung an {name}.",
+                              "warn")
+                ergebnis = gelesen
+        else:
+            ergebnis = dict(ergebnis,
+                            error=self._copp_meldung(ergebnis["error"]))
+        self._on_sequence_result(ergebnis)
+
     def _seq_tcp_bahn(self, punkte, tcp):
         """TCP-Orte zu Stuetzpunkten, auf einer Kopie des Achsstands.
 
@@ -8063,6 +8348,11 @@ class UrdfViewer(tk.Tk):
                       if 0 <= i < len(namen)]
             if umkehr:
                 herkunft["umkehr"] = ",".join(umkehr)
+        elif verfahren == copp_folge.VERFAHREN_COPP:
+            # Seit 2.5. Dieselben Schluessel wie in copp_bahn.py, damit beide
+            # dieselben Zeilen in die CSV schreiben.
+            copp_folge.herkunft_ergaenzen(herkunft,
+                                          self.seq_copp_auftrag or {}, result)
         else:
             herkunft["sampling_time"] = float(
                 self.moveit_config.planner["sampling_time"])
@@ -8198,6 +8488,77 @@ class UrdfViewer(tk.Tk):
                 f"Abschnitt(e) {', '.join(str(n) for n in leer)} ohne "
                 f"Stuetzpunkte.", "warn")
 
+    def _seq_copp_bericht(self, result, teilbahnen):
+        """Was nur die COPP-Rechnung meldet (seit 2.5).
+
+        Gemessen, nicht eingestellt: die groessten Faktoren gegen die
+        Achsgrenzen samt Ruck, an den Stuetzstellen des Loesers und an der
+        Abtastung, und die Kennwerte des Ziels. Was der Wrapper als Hinweis
+        meldet, steht ungekuerzt da.
+        """
+        copp = result.get("copp") or {}
+        auftrag = self.seq_copp_auftrag or {}
+
+        def zahl(schluessel):
+            return float(copp.get(schluessel) or 0.0)
+
+        self._seq_write(
+            f"COPP {copp.get('loeser_anzeige') or '?'} (copp "
+            f"{copp.get('copp_version') or '?'}, Wrapper Stand "
+            f"{copp.get('wrapper_stand')}): {len(teilbahnen)} Abschnitt(e), "
+            f"angehalten an {len(teilbahnen) - 1} Punkt(en), sonst mit "
+            f"path_tolerance {float(auftrag.get('path_tolerance', 0.0)):g} "
+            f"rad ueberschliffen. Punkte je Abschnitt: "
+            + ", ".join(str(n) for n in teilbahnen)
+            + ". Stuetzstellen: "
+            + ", ".join(str(n) for n in copp.get("stuetzstellen") or [])
+            + "; Loesungen je Abschnitt: "
+            + ", ".join(str(n) for n in copp.get("iterationen") or [])
+            + "; Verfeinerungsrunden: "
+            + ", ".join(str(n) for n in copp.get("verfeinerung_runden") or [])
+            + ".", "ok")
+        stuetz_ok = bool(copp.get("grenzen_stuetzstellen_eingehalten"))
+        abgetastet = max(zahl("v_faktor_max"), zahl("a_faktor_max"),
+                         zahl("j_faktor_max"))
+        self._seq_write(
+            f"Achsgrenzen an den Stuetzstellen: v bis "
+            f"{zahl('v_faktor_max_stuetzstellen'):.4f}, a bis "
+            f"{zahl('a_faktor_max_stuetzstellen'):.4f}, Ruck bis "
+            f"{zahl('j_faktor_max_stuetzstellen'):.4f} der Grenze "
+            f"({'eingehalten' if stuetz_ok else 'VERLETZT'}); abgetastet v "
+            f"{zahl('v_faktor_max'):.4f}, a {zahl('a_faktor_max'):.4f}, "
+            f"Ruck {zahl('j_faktor_max'):.4f}"
+            + (" (eingehalten)." if copp.get("grenzen_eingehalten") else
+               f" (bis {100.0 * (abgetastet - 1.0):.3f} % darueber, "
+               f"zwischen den Stuetzstellen).")
+            + " Keine Kollisionspruefung, keine kartesischen Grenzen.",
+            "ok" if stuetz_ok and abgetastet <= 1.001 else "warn")
+        grenzen = auftrag.get("grenzen") or {}
+        if grenzen.get("max_jerk"):
+            faktor = float(auftrag.get("jerk_scaling", 1.0))
+            self._seq_write(
+                "Ruckgrenzen (mal Override): " + ", ".join(
+                    f"{name} {float(wert) * faktor:g}" for name, wert in
+                    zip(auftrag.get("gelenke") or [], grenzen["max_jerk"]))
+                + ".", "info")
+        kennwerte = (f"Kennwerte: Energie {zahl('energie_s'):.4f} s, "
+                     f"Momentvariation {zahl('ruckvariation'):.3f}")
+        if copp.get("zielwert") is not None:
+            kennwerte += f", Zielwert {zahl('zielwert'):.4f}"
+        self._seq_write(kennwerte + " (Punktmasse, normiert mit "
+                        "max_acceleration).", "info")
+        if copp.get("verworfen_punkte"):
+            self._seq_write("Zu dicht, verworfen: "
+                            + ", ".join(copp["verworfen_punkte"]) + ".",
+                            "warn")
+        for hinweis in copp.get("hinweise") or ():
+            self._seq_write(f"COPP: {hinweis}", "warn")
+        leer = [nummer + 1 for nummer, n in enumerate(teilbahnen) if n == 0]
+        if leer:
+            self._seq_write(
+                f"Abschnitt(e) {', '.join(str(n) for n in leer)} ohne "
+                f"Bewegung.", "warn")
+
     def _seq_diagnosis(self):
         """Nach einer gescheiterten Folge zeigen, womit gefragt wurde.
 
@@ -8228,6 +8589,17 @@ class UrdfViewer(tk.Tk):
             self._seq_write("Pruefen in der Shell: python3 "
                             "intrinsic_lin_rechner.py --pruefen "
                             + intrinsic_folge.wrapper_pfad(), "warn")
+            return
+        if self.seq_verfahren_geplant == copp_folge.VERFAHREN_COPP:
+            zeilen = self.copp.protokoll(12)
+            for zeile in zeilen:
+                self._log(f"copp_rechner: {zeile}", "warn")
+                self._seq_write(zeile, "warn")
+            if self.copp.ordner:
+                self._seq_write(f"Auftrag, Antwort und Wrapper-Dateien in "
+                                f"{self.copp.ordner}", "warn")
+            self._seq_write("Pruefen in der Shell: python3 copp_rechner.py "
+                            "--pruefen " + copp_folge.wrapper_pfad(), "warn")
             return
         schritte = self.seq_schritte or ()
         if schritte:
@@ -8332,6 +8704,8 @@ class UrdfViewer(tk.Tk):
         elif (self.seq_verfahren_geplant
               == intrinsic_folge.VERFAHREN_INTRINSIC):
             self._seq_intrinsic_bericht(result, teilbahnen)
+        elif self.seq_verfahren_geplant == copp_folge.VERFAHREN_COPP:
+            self._seq_copp_bericht(result, teilbahnen)
         elif len(teilbahnen) == 1:
             self._seq_write(
                 "Eine einzige Teilbahn -- alle Uebergaenge wurden "
@@ -8554,7 +8928,13 @@ class UrdfViewer(tk.Tk):
         # herausfaellt. Der Preis ist, dass sich einzelne der drei Zahlen
         # nicht durch eine Sonde absichern lassen -- die Sonde deckt den
         # Aufruf als Ganzes ab.
-        recorder = PathRecorder(min_dist=0.0, min_angle=0.0, min_joint=0.0)
+        # Seit 2.5 so gross wie die Folge. Mit dem Standard RECORD_MAX_POINTS
+        # verlor eine lange Folge still ihren Anfang -- der Rekorder ist ein
+        # Ringpuffer (geschehen bei TOTG mit resample_dt 0.1 ms).
+        recorder = PathRecorder(
+            max_points=max(einstellungen.RECORD_MAX_POINTS,
+                           len(self.seq_points) + 1),
+            min_dist=0.0, min_angle=0.0, min_joint=0.0)
         frames = self._record_frames()
         recorder.start(self._record_columns(), frames, self._record_chain(),
                        couplings=self._record_couplings(),
@@ -8590,6 +8970,8 @@ class UrdfViewer(tk.Tk):
             if (herkunft.get("verfahren")
                     == intrinsic_folge.VERFAHREN_INTRINSIC):
                 zusatz = intrinsic_folge.zusatzzeilen(herkunft)
+            elif herkunft.get("verfahren") == copp_folge.VERFAHREN_COPP:
+                zusatz = copp_folge.zusatzzeilen(herkunft)
             else:
                 zusatz = totg_folge.zusatzzeilen(herkunft)
             written = recorder.write_csv(path, zusatz=zusatz)
@@ -8607,6 +8989,132 @@ class UrdfViewer(tk.Tk):
                         f"{os.path.join(HIER, BAHN_VIEWER)} {path} -- fuer "
                         f"den Vergleich die zweite Datei dazuladen.", "ok")
 
+
+    # ----------------------------------------------------------------------
+    # Weitergabe an ROS 2 (seit 2.5)
+    # ----------------------------------------------------------------------
+
+    def _uebergabe_fenster(self):
+        """Auf welchen Wegen die geplante Folge an ROS 2 geht.
+
+        Fuer jedes Verfahren. Gesendet wird die Folge, wie sie in seq_points
+        liegt -- dieselbe, die 'Folge fahren' abfaehrt und die CSV schreibt.
+        """
+        if self._show_window(self.uebergabe_window):
+            return
+        window = tk.Toplevel(self.seq_window or self)
+        self.uebergabe_window = window
+        window.title("An ROS 2")
+        window.configure(background=BG)
+        window.protocol("WM_DELETE_WINDOW", self._uebergabe_schliessen)
+        rahmen = ttk.Frame(window, padding=PAD)
+        rahmen.pack(fill="both", expand=True)
+        rahmen.columnconfigure(1, weight=1)
+        for zeile, (text, schalter, variable) in enumerate((
+                ("JointTrajectory auf Thema", self.uebergabe_thema_an,
+                 self.uebergabe_thema_var),
+                ("FollowJointTrajectory an Aktion", self.uebergabe_aktion_an,
+                 self.uebergabe_aktion_var))):
+            ttk.Checkbutton(rahmen, text=text, variable=schalter).grid(
+                row=zeile, column=0, sticky="w", pady=(0, 6))
+            feld = self._entry(rahmen, width=48)
+            feld.configure(textvariable=variable, justify="left")
+            feld.grid(row=zeile, column=1, sticky="ew", padx=(8, 0),
+                      pady=(0, 6))
+        ttk.Checkbutton(
+            rahmen, text=f"DisplayTrajectory fuer RViz "
+                         f"({bahn_uebergabe.ANZEIGE_THEMA})",
+            variable=self.uebergabe_anzeige_an).grid(
+                row=2, column=0, columnspan=2, sticky="w")
+        ttk.Label(rahmen,
+                  text="Gesendet wird die zuletzt geplante Folge, gleich "
+                       "welches Verfahren. Thema: TRANSIENT_LOCAL, ein "
+                       "spaeter Abonnent bekommt die letzte Bahn noch. "
+                       "Aktion: ein Controller (ros2_control) faehrt die "
+                       "Bahn, das Ergebnis steht im Bericht. RViz: Anzeige "
+                       "'Trajectory' (MoveIt) auf /display_planned_path. "
+                       "Ueber /joint_states faehrt 'Folge fahren'.",
+                  style="Muted.TLabel", wraplength=560).grid(
+                      row=3, column=0, columnspan=2, sticky="w",
+                      pady=(10, 0))
+        knoepfe = ttk.Frame(rahmen)
+        knoepfe.grid(row=4, column=0, columnspan=2, sticky="ew",
+                     pady=(12, 0))
+        ttk.Button(knoepfe, text="Senden", command=self._uebergabe_senden,
+                   width=16).pack(side="left")
+        ttk.Button(knoepfe, text="Schliessen",
+                   command=self._uebergabe_schliessen,
+                   width=16).pack(side="right")
+
+    def _uebergabe_schliessen(self):
+        window = self.uebergabe_window
+        self.uebergabe_window = None
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
+    def _uebergabe_senden(self):
+        """Die geplante Folge an RosBridge geben. Wartet auf nichts: die
+        Antworten kommen als "uebergabe" ueber _tick (_on_uebergabe_result).
+        """
+        if not self.seq_points:
+            self._log("Keine geplante Folge vorhanden. Erst 'Folge planen'.",
+                      "warn")
+            return
+        if not self.ros.running:
+            self._log("ROS 2 laeuft nicht: nichts weiterzugeben.", "error")
+            return
+        wege = [weg for weg, an in (("thema", self.uebergabe_thema_an),
+                                    ("aktion", self.uebergabe_aktion_an),
+                                    ("anzeige", self.uebergabe_anzeige_an))
+                if an.get()]
+        if not wege:
+            self._log("An ROS 2: kein Weg gewaehlt", "warn")
+            return
+        # Die Gelenke, die die Folge fuehrt, in der Reihenfolge der URDF.
+        # Nicht alle beweglichen: ein Greifer ausserhalb der Planungsgruppe
+        # steht in keinem Stuetzpunkt.
+        gefuehrt = self.seq_points[0][1]
+        gelenke = [j["name"] for j in self.joints
+                   if j["type"] != "fixed" and j["mimic"] is None
+                   and j["name"] in gefuehrt]
+        try:
+            punkte = bahn_uebergabe.aus_folge(gelenke, self.seq_points)
+        except bahn_uebergabe.UebergabeFehler as exc:
+            self._log(f"An ROS 2: {exc}", "error")
+            self._seq_write(f"An ROS 2: {exc}", "error")
+            return
+        # Startzustand der Anzeige: der Stand beim Planen, samt Mimic.
+        start = {name: float(wert)
+                 for name, wert in (self.seq_ik_start or {}).items()}
+        if not start:
+            start = dict(zip(gelenke, punkte[0][1]))
+            apply_couplings(self.joints, start)
+        verfahren = (self.seq_herkunft or {}).get(
+            "verfahren", self.seq_verfahren_geplant or "?")
+        self.ros.request_uebergabe({
+            "wege": wege,
+            "gelenke": gelenke,
+            "punkte": punkte,
+            "thema": self.uebergabe_thema_var.get().strip(),
+            "aktion": self.uebergabe_aktion_var.get().strip(),
+            "model_id": self.robot_name or self.robot_var.get(),
+            "start": start,
+            # Fuer die Anzeige "Trajectory" in RViz, die ihr Modell sonst
+            # bis zu 10 s lang sucht (siehe bahn_uebergabe.SRDF_THEMA).
+            "srdf": self.moveit_srdf or "",
+        })
+        text = (f"{verfahren}-Folge ({len(punkte)} Punkte, "
+                f"{punkte[-1][0]:.3f} s) an ROS 2: " + ", ".join(wege))
+        self._log(text, "info")
+        self._seq_write("")
+        self._seq_write(text, "info")
+
+    def _on_uebergabe_result(self, value):
+        """Antwort aus RosBridge auf eine Weitergabe (seit 2.5)."""
+        text = f"An ROS 2: {value.get('text', '')}"
+        stufe = "ok" if value.get("ok") else "error"
+        self._log(text, stufe)
+        self._seq_write(text, stufe)
 
     # ----------------------------------------------------------------------
     # Kinematik
@@ -11049,6 +11557,8 @@ class UrdfViewer(tk.Tk):
                 self._on_ik_result(value)
             elif kind == "sequence":
                 self._on_sequence_result(value)
+            elif kind == "uebergabe":
+                self._on_uebergabe_result(value)
             elif kind == "sequence_ready":
                 # Nur melden, wenn es fehlt. Dass etwas da ist, das da
                 # sein soll, ist keine Nachricht.
@@ -11057,6 +11567,7 @@ class UrdfViewer(tk.Tk):
                               "traegt aber die Sequence-Capability nicht. "
                               "Punktfolgen gehen damit nicht.", "warn")
         self._totg_poll()
+        self._copp_poll()
         self._intrinsic_poll()
         self._moveit_watch()
         self._params_status()
@@ -11089,6 +11600,7 @@ class UrdfViewer(tk.Tk):
         self._close_sequence()
         self.totg.aufraeumen()
         self.intrinsic.aufraeumen()
+        self.copp.aufraeumen()
         self.moveit.stop(keep_workdir=False)
         self.ros.shutdown()
         self.destroy()

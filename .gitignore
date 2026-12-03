@@ -12,6 +12,10 @@ __pycache__/
 /lin_antwort.json
 /lin_params.yaml
 /totg_params.yaml
+/copp_lauf_*/
+
+# Rust: Bauordner des copp_wrapper (das fertige Programm liegt in bin/)
+/copp_wrapper/target/
 
 # Videos nicht ins Repository (zu gross; GitHub nimmt Dateien ueber 100 MB nicht an)
 *.mp4

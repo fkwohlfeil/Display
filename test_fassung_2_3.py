@@ -182,7 +182,9 @@ class Bruecke(unittest.TestCase):
         self.addCleanup(attrappe.stop)
 
     def test_stand(self):
-        self.assertEqual(ros_bruecke.STAND, 2)
+        # Seit 2.5 Stand 3 (request_uebergabe, An ROS 2). Was 2.3 hier
+        # prueft -- nur Achsziele in _send_sequence --, gilt unveraendert.
+        self.assertEqual(ros_bruecke.STAND, 3)
 
     def test_posten_ohne_achsziel_ist_fehler(self):
         last = folge().nutzlast("arm", {"j1": 0.0, "j2": 0.0}, 0.01, tag=3)
@@ -316,8 +318,9 @@ class Oberflaeche(unittest.TestCase):
                 break
         else:
             self.fail("MODUL_STAENDE nicht gefunden")
-        # Seit 2.4 elf: ros_fassung ist dazugekommen.
-        self.assertEqual(len(staende), 11)
+        # Seit 2.4 elf: ros_fassung ist dazugekommen. Seit 2.5 zwoelf:
+        # bahn_uebergabe.
+        self.assertEqual(len(staende), 12)
         for name, soll in staende.items():
             modul = importlib.import_module(name)
             self.assertEqual(modul.STAND, soll, name)

@@ -20,7 +20,12 @@ Was man damit tun kann:
 - ein Robotermodell (URDF) laden, ansehen und bearbeiten,
 - Achsen direkt stellen oder joggen,
 - Einzelbewegungen planen und abfahren (PTP, LIN),
-- Punktfolgen mit drei Verfahren planen und vergleichen (Pilz, TOTG, Intrinsic),
+- Punktfolgen mit vier Verfahren planen und vergleichen (Pilz, TOTG, Intrinsic,
+  COPP – das einzige mit Ruckgrenze je Achse),
+- geplante Folgen an ROS 2 weitergeben: als JointTrajectory, an einen
+  Controller (FollowJointTrajectory) oder an RViz (DisplayTrajectory),
+- COPP auch ohne Oberfläche planen, als CSV speichern und weitergeben
+  (`copp_bahn.py`, Abschnitt 7.6),
 - die Bahn des TCP (Tool Center Point) aufzeichnen und als CSV speichern,
 - Bahnen im Programm **Bahnansicht** in 3D ansehen und vergleichen.
 
@@ -504,7 +509,13 @@ Das Skript ist gegen Pilz 2.12.4 geprüft; mit `--pruefen` stellt es fest, ob
 der Patch angewendet ist, mit `--zurueck` entfernt es ihn.
 :::
 
-### 2.5 Intrinsic-Wrapper einrichten
+### 2.5 Wrapper einrichten (Intrinsic, COPP)
+
+Zwei Verfahren rechnen in einem eigenen kleinen Programm, einem *Wrapper*:
+Intrinsic im `intrinsic_toppra_wrapper` (C++), COPP im `copp_wrapper` (Rust).
+Beide liegen fertig gebaut im Projekt; eingerichtet wird nur, was man nutzt.
+
+#### Intrinsic-Wrapper
 
 Nur für das Verfahren Intrinsic. Der `intrinsic_toppra_wrapper` ist ein
 kleines eigenes Programm, das Bahnkurven und TOPP-RA aus Intrinsic Core
@@ -573,6 +584,70 @@ es Intrinsic Core, Bazel und rund 19 GB Platz; die Schritte stehen in
 **Anhang B** am Ende dieses Teils.
 :::
 
+#### COPP-Wrapper
+
+Nur für das Verfahren COPP und für `copp_bahn.py`. Der `copp_wrapper` ruft die
+Löser TOPP3-SOCP, TOPP3-LP und COPP3-SOCP aus der Rust-Bibliothek (Crate)
+[copp 0.2.2](https://docs.rs/crate/copp/0.2.2) auf. Er liegt fertig gebaut
+unter `copp_wrapper/bin/`; Rust ist dafür **nicht** nötig, `moveit_py` auch
+nicht.
+
+Voraussetzungen: x86-64 mit Ubuntu 22.04 oder 24.04 (glibc ab 2.34). Einen
+besonderen Prozessor braucht er nicht, er ist für x86-64 allgemein gebaut.
+
+::: anwenden
+Ohne weitere Angabe findet die Oberfläche den Wrapper selbst neben ihren
+Programmdateien. Nötig ist nur das Ausführrecht:
+
+```bash
+chmod +x ~/Display/copp_wrapper/bin/copp_wrapper
+```
+
+Ein anderer Ort, etwa nach einem eigenen Bau, geht über die
+Umgebungsvariable `COPP_WRAPPER` (dauerhaft in `~/.bashrc`) oder für einen
+Start über `copp_wrapper:=…` (Abschnitt 3).
+:::
+
+::: pruefen
+```bash
+cd ~/Display
+copp_wrapper/bin/copp_wrapper --pruefen
+python3 copp_rechner.py --pruefen
+```
+
+Erwartete Ausgabe von `copp_wrapper --pruefen` (der Selbsttest rechnet mit
+allen drei Lösern eine kleine Bahn):
+
+```text
+copp_wrapper Stand 1, copp 0.2.2
+Selbsttest topp3_socp 2.824 s, topp3_lp 2.824 s, copp3_socp 2.826 s
+ok
+```
+
+`copp_rechner.py --pruefen` nennt dazu `PyYAML ok` und endet ebenfalls mit
+`ok`. Ein Testauftrag ohne Oberfläche; die Antwort muss `"ok": true`
+enthalten:
+
+```bash
+copp_wrapper/bin/copp_wrapper copp_wrapper/beispiel_auftrag_copp.json /tmp/antwort.json
+```
+:::
+
+::: fehler
+- **„Permission denied“:** Das Ausführrecht fehlt; `chmod +x` wie oben.
+- **„version `GLIBC_2.34' not found“:** Ubuntu älter als 22.04; der Wrapper
+  muss dort selbst gebaut werden (Anhang C).
+- **„Wrapper hat Stand 0, noetig ist 1“:** Ein fremdes Programm steht unter
+  dem Pfad; `echo $COPP_WRAPPER` prüfen.
+:::
+
+::: hinweis
+**Selbst bauen ist nur nötig,** wenn jemand die Quellen unter
+`copp_wrapper/src/` ändert oder eine andere Fassung der Crate einsetzen will.
+Dafür braucht es Rust (`cargo`) und eine Internetverbindung zu crates.io; die
+Schritte stehen in **Anhang C** am Ende dieses Teils.
+:::
+
 ### 2.6 Installation prüfen
 
 ::: pruefen
@@ -583,6 +658,8 @@ python3 test_fassung_2_4.py                  # ebenso (Humble und Jazzy)
 python3 totg_rechner.py --pruefen            # Distribution, TOTG-Weg, "moveit_core 2.12.4 <pfad>", "ok"
 python3 intrinsic_lin_rechner.py --pruefen   # "moveit_core … <pfad>" und "ok"
 $INTRINSIC_WRAPPER --pruefen                 # "Stand 3, …" und "ok"
+python3 test_fassung_2_5.py                  # COPP und An ROS 2, am Ende "OK"
+python3 copp_rechner.py --pruefen            # "copp_wrapper Stand 1, copp 0.2.2" und "ok"
 ros2 launch display_launch4.py               # Oberfläche und RViz2
 ```
 
@@ -590,7 +667,7 @@ ros2 launch display_launch4.py               # Oberfläche und RViz2
   `/opt/ros/jazzy/…` (apt) oder `~/ws_moveit/install/…` (Overlay).
 - In der Oberfläche **Parameter...** → **Neu starten**; nach einigen Sekunden
   steht in der Fußzeile `move_group  bereit`. Dann im Fenster „Punktfolge“ das
-  Beispiel nacheinander mit Pilz, TOTG und Intrinsic planen.
+  Beispiel nacheinander mit Pilz, TOTG, Intrinsic und COPP planen.
 :::
 
 ::: fehler
@@ -619,6 +696,9 @@ Auf dem Rechner:
 │       └── intrinsic_toppra_wrapper     frisch gebautes Programm
 └── .cache/bazel/                        Bazel-Cache (rund 19 GB)
 
+│   nur beim Selbstbau des COPP-Wrappers (Anhang C):
+├── .rustup/  .cargo/                    Rust und der Cache von crates.io
+
 /opt/ros/jazzy/                          ROS 2 Jazzy und MoveIt 2 (apt)
 /opt/ros/humble/                         statt dessen unter Humble (Abschnitt 2.8)
 /tmp/urdf_gui_moveit_*/                  Arbeitsordner von move_group (zur Laufzeit)
@@ -636,16 +716,18 @@ Display/
 ├── bahn_viewer3.py                  Bahnansicht, eigenständig
 ├── einstellungen.py  stil.py  matrix.py  anzeige.py  urdf_modell.py
 │   kinematik.py  ros_fassung.py  moveit_konfig.py  bahn.py
-│   totg_prozess.py  ros_bruecke.py
+│   totg_prozess.py  bahn_uebergabe.py  ros_bruecke.py
 │                                    Basismodule
 ├── konvention.py  sequenz.py  totg_folge.py  intrinsic_folge.py
-│   totg_nachbau.py                  Rechenmodule ohne Tk und ROS
-├── totg_rechner.py  intrinsic_lin_rechner.py
+│   copp_folge.py  totg_nachbau.py   Rechenmodule ohne Tk und ROS
+├── totg_rechner.py  intrinsic_lin_rechner.py  copp_rechner.py
 │                                    Rechner, laufen als Kindprozesse
+├── copp_bahn.py                     COPP ohne Oberfläche (Abschnitt 7.6)
 ├── intrinsic_lin_auftrag.py         Joint Limits lesen; Hilfsskript
 ├── test_*.py  mutation_intrinsic_folge.py
 │                                    Tests
 ├── intrinsic_toppra_wrapper/        Intrinsic-Wrapper: Quellen und bin/ (Abschnitt 2.5)
+├── copp_wrapper/                    COPP-Wrapper: Quellen (Rust) und bin/ (Abschnitt 2.5)
 ├── patch_pilz_sampling_time_1.py    Patch für Pilz: einstellbare Abtastzeit
 ├── patch_lin_rechner_mimic_3.py     früherer Patch des LIN-Rechners
 ├── README.md  .gitignore  .gitattributes
@@ -726,6 +808,8 @@ Was sich in der Bedienung unterscheidet:
 - **TRAC-IK (Abschnitt 5.4)** steht unter Humble nur nach einem Quellbau zur
   Verfügung; ohne ihn meldet das Protokoll das beim Start von move_group.
   KDL und LMA sind in `ros-humble-moveit` enthalten.
+- **COPP und „An ROS 2“** laufen unter Humble unverändert. Der `copp_wrapper`
+  wurde unter Ubuntu 22.04 gebaut und getestet.
 
 ## 3 Starten und Beenden
 
@@ -746,6 +830,7 @@ die geladene Distribution (`ROS 2 Jazzy` oder `ROS 2 Humble`). Varianten:
 | `… rviz:=false` | ohne RViz2 |
 | `… software_gl:=false` | RViz mit Grafikkarte (unter WSL nicht verwenden) |
 | `… intrinsic_wrapper:=/pfad/zum/intrinsic_toppra_wrapper` | anderer Ort des Intrinsic-Wrappers |
+| `… copp_wrapper:=/pfad/zum/copp_wrapper` | anderer Ort des COPP-Wrappers (Standard: `copp_wrapper/bin/` im Projekt) |
 | `python3 urdf_gui.py [URDF]` | nur die Oberfläche, ohne Launch (ohne Angabe: `bmKinematic.urdf`) |
 
 **Beenden:** das Hauptfenster schließen. Gibt es ungespeicherte Änderungen am
@@ -1068,10 +1153,11 @@ von Pilz abgelehnt würde.
    1 Teilbahn(en) fahrbereit“ oder der Grund eines Fehlers.
 2. **PUNKTLISTE** – Eingabefeld, beim ersten Öffnen mit einem Beispiel.
 3. **BERICHT** – Ergebnis von Prüfung, IK-Kette und Planung.
-4. **Verfahren** – Pilz, TOTG oder Intrinsic, dazu die Felder des Verfahrens
-   (nicht zutreffende Felder sind grau).
+4. **Verfahren** – Pilz, TOTG, Intrinsic oder COPP, dazu die Felder des
+   Verfahrens (nicht zutreffende Felder sind grau). Die Felder von COPP stehen
+   in einer zweiten Zeile darunter.
 5. **Tasten** – „Pruefen“, „Lage anfuegen“, „Folge planen“, „Folge fahren“,
-   „Bahn als CSV...“, „Schliessen“.
+   „Bahn als CSV...“, „An ROS 2...“, „Schliessen“.
 
 ### 7.1 Punktliste schreiben
 
@@ -1118,7 +1204,8 @@ Regeln, die „Pruefen“ meldet:
 - Der **letzte Punkt braucht `radius=0`**.
 - Bei Pilz und TOTG dürfen sich die **Überschleifkugeln** zweier Nachbarpunkte
   nicht überlappen: Radius(i) + Radius(i+1) < Abstand. Der Bericht zeigt je Paar
-  Abstand, belegten und freien Platz. Bei Intrinsic ist das nur ein Hinweis.
+  Abstand, belegten und freien Platz. Bei Intrinsic und COPP ist das nur ein
+  Hinweis.
 - `CIRC` ist in der Punktliste derzeit nicht nutzbar: es gibt kein Feld für den
   nötigen Hilfspunkt, die Prüfung meldet deshalb immer einen Fehler.
 
@@ -1127,27 +1214,62 @@ Regeln, die „Pruefen“ meldet:
 
 ### 7.2 Verfahren wählen
 
-| | Pilz | TOTG | Intrinsic |
-|---|---|---|---|
-| Rechnung | `move_group`, Service `/plan_sequence_path` | MoveIt-TOTG im Hilfsprozess `totg_rechner.py` | Intrinsic Core (Kurve, TOPP-RA) mit MoveIt-IK im Hilfsprozess |
-| Fahrarten | PTP, LIN | Gerade im Joint Space; LIN wirkt nicht (Warnung) | LIN und PTP |
-| Radius 0 | Genauhalt | Genauhalt | Genauhalt |
-| Radius > 0 | Überschleifkugel mit diesem Radius | verschleifen mit `path_tolerance`, der Wert wird nicht gelesen | zwischen LIN-Zeilen: Eckenverrundung mit **einem** Radius für alle; sonst Überschleifen im Joint Space |
-| Tempo/Beschleunigung | je Punkt | ein Wert für die ganze Folge | ein Wert für die ganze Folge |
-| Voraussetzung | Ruckig aus bei Radius > 0 | `move_group` aus dem Parameterfenster gestartet und nicht veraltet | wie TOTG, zusätzlich Wrapper und Tip-Link |
-| Rechenzeit | Sekundenbruchteile | einige Sekunden (MoveIt startet) | länger; Timeout 5 min |
+| | Pilz | TOTG | Intrinsic | COPP |
+|---|---|---|---|---|
+| Rechnung | `move_group`, Service `/plan_sequence_path` | MoveIt-TOTG im Hilfsprozess `totg_rechner.py` | Intrinsic Core (Kurve, TOPP-RA) mit MoveIt-IK im Hilfsprozess | Crate `copp` (TOPP3/COPP3) im `copp_wrapper`, Hilfsprozess `copp_rechner.py` |
+| Fahrarten | PTP, LIN | Gerade im Joint Space; LIN wirkt nicht (Warnung) | LIN und PTP | wie TOTG: Gerade im Joint Space |
+| Radius 0 | Genauhalt | Genauhalt | Genauhalt | Genauhalt |
+| Radius > 0 | Überschleifkugel mit diesem Radius | verschleifen mit `path_tolerance`, der Wert wird nicht gelesen | zwischen LIN-Zeilen: Eckenverrundung mit **einem** Radius für alle; sonst Überschleifen im Joint Space | überschleifen mit `path_tolerance` (C3-stetiger Bogen), der Wert wird nicht gelesen |
+| Ruck (Jerk) | nicht begrenzt | nicht begrenzt | nicht begrenzt | **begrenzt** je Achse (`jerk` aus Abschnitt 5.2) |
+| Tempo/Beschleunigung | je Punkt | ein Wert für die ganze Folge | ein Wert für die ganze Folge | ein Wert für die ganze Folge; der Ruck folgt der Beschleunigung |
+| Voraussetzung | Ruckig aus bei Radius > 0 | `move_group` aus dem Parameterfenster gestartet und nicht veraltet | wie TOTG, zusätzlich Wrapper und Tip-Link | wie TOTG, zusätzlich Wrapper (Abschnitt 2.5) |
+| Rechenzeit | Sekundenbruchteile | einige Sekunden (MoveIt startet) | länger; Timeout 5 min | Zehntelsekunden bis einige 10 s je Abschnitt (viele Ecken); Timeout 5 min |
 
 Felder in der Verfahrenszeile:
 
 | Feld | Einheit | Standard | gilt für | Bedeutung |
 |---|---|---|---|---|
-| `path_tolerance` | rad | 0.1 | TOTG | Verschleifen an den Ecken im Joint Space (> 0 … 10) |
-| `resample_dt` | s | 0.01 | TOTG, Intrinsic | Abstand der ausgegebenen Stützpunkte (1e-4 … 1) |
+| `path_tolerance` | rad | 0.1 | TOTG, COPP | Verschleifen an den Ecken im Joint Space (> 0 … 10): größte Abweichung vom Punkt |
+| `resample_dt` | s | 0.01 | TOTG, Intrinsic, COPP | Abstand der ausgegebenen Stützpunkte (1e-4 … 1) |
 | `rundung_rot` | rad | 0.1 | Intrinsic | Verrundung der Drehung an den Ecken |
 | `gelenk_abtastung` | rad | 0.05 | Intrinsic | Abstand der Stützpunkte im Joint Space; zu grob → kurze Ecken verschwinden |
 | `ueberschleifen` | rad | 0.2 | Intrinsic | Überschleifen im Joint Space (Standard wie Intrinsic) |
 | `v_bahn` | m/s | leer | Intrinsic | Obergrenze der TCP-Geschwindigkeit (leer = keine), mal Override |
 | `a_bahn` | m/s² | leer | Intrinsic | Obergrenze der TCP-Beschleunigung (leer = keine), mal Override |
+| `COPP Loeser` | – | TOPP3-SOCP | COPP | TOPP3-SOCP, TOPP3-LP oder COPP3-SOCP (siehe unten) |
+| `stuetzabstand` | rad | 0.005 | COPP | Abstand der Stützstellen, an denen der Löser die Grenzen hält (1e-4 … 0.5); kleiner = genauer, aber langsamer |
+| `w_energie` | – | 0.1 | COPP3-SOCP | Gewicht der Energie gegen die Fahrzeit (0 … 1000) |
+| `w_ruckvar` | – | 0 | COPP3-SOCP | Gewicht der Momentvariation gegen die Fahrzeit (0 … 1000) |
+
+**Die drei Löser von COPP:**
+
+- **TOPP3-SOCP** – zeitoptimal unter Geschwindigkeits-, Beschleunigungs- und
+  Ruckgrenzen. Die Voreinstellung.
+- **TOPP3-LP** – dasselbe Ziel mit einer linearen Näherung; meist etwas
+  schneller gerechnet, bei sehr engen Ruckgrenzen kann die Bahn etwas
+  langsamer ausfallen.
+- **COPP3-SOCP** – wägt die Fahrzeit gegen Energie (`w_energie`) und
+  Momentvariation (`w_ruckvar`) ab. Mit größerem `w_energie` wird die Bahn
+  sanfter und länger. „Moment“ heißt hier Achsbeschleunigung, normiert mit
+  ihrer Grenze; ein Robotermodell mit Massen gibt es nicht. Mit 0 und 0
+  rechnet COPP3 zeitoptimal wie TOPP3.
+
+Der Löser hält die Grenzen an seinen **Stützstellen**. Danach prüft COPP
+jedes Intervall auch dazwischen; liegt eine Grenze dort um mehr als 0,5 %
+darüber, wird das Intervall geteilt und neu gerechnet, höchstens fünfmal
+(„Verfeinerungsrunden“ im Bericht). Bei langen Abschnitten mit vielen engen
+Ecken kostet das Rechenzeit; ein Rest steht im Bericht. **TOPP3-LP** ist
+nahe den Halten numerisch empfindlich: Ein unbrauchbares Profil lehnt COPP
+ab („… lieferte ein unbrauchbares Profil …“ oder „numerisch instabil“);
+dann TOPP3-SOCP wählen.
+
+Die Ruckgrenzen stehen im Fenster „Bewegungsparameter“, Reiter
+„Achsgrenzen“, Spalte `jerk` (Abschnitt 5.2; Standard 10 × Beschleunigung)
+und gelten erst nach **Neu starten** von `move_group`. Eine leere Spalte
+`jerk` ist für COPP ein Fehler. Gefahren wird, wie bei TOTG, auf Geraden im
+Joint Space; an verschliffenen Punkten liegt ein Bogen, der stetig in Lage,
+Richtung, Krümmung und deren Änderung anschließt – nur so bleibt der Ruck
+begrenzt.
 
 Umschalten des Verfahrens verwirft die Fahrbereitschaft einer geplanten Folge,
 nicht deren Ergebnis; die CSV lässt sich weiter schreiben.
@@ -1171,7 +1293,9 @@ nicht deren Ergebnis; die CSV lässt sich weiter schreiben.
    will, plant sie zweimal.
 5. **Bahn als CSV...** – schreibt die *geplante* Bahn (alle Stützpunkte,
    ungefiltert) mit Verfahren, Parametern und Eckwerten im Dateikopf, als
-   `plan_<verfahren>_<Datum>_<Uhrzeit>.csv`.
+   `plan_<verfahren>_<Datum>_<Uhrzeit>.csv`. Seit 2.5 auch lange Folgen
+   vollständig (vorher fehlte über 20 000 Punkten still der Anfang).
+6. **An ROS 2...** – gibt die geplante Folge an ROS 2 weiter (Abschnitt 7.5).
 
 Bremsen oder STOP während der IK-Kette oder der Rechnung bricht die Planung ab.
 
@@ -1186,6 +1310,99 @@ Bremsen oder STOP während der IK-Kette oder der Rechnung bricht die Planung ab.
 | „N Teilbahnen“ bei Pilz | an N − 1 Übergängen wird angehalten |
 | „Abschnitt(e)“ bei TOTG/Intrinsic | Stücke zwischen Genauhalten und Umkehrpunkten |
 | „Ecken … Abstand … v …“ | gemessene Bahnabweichung und Geschwindigkeit an jedem Zwischenpunkt |
+| „COPP TOPP3-SOCP (copp 0.2.2, Wrapper Stand 1) …“ | Löser, Abschnitte, Punkte und Stützstellen je Abschnitt, Zahl der Lösungen und der Verfeinerungsrunden |
+| „Achsgrenzen an den Stuetzstellen: v bis …, a bis …, Ruck bis … (eingehalten)“ | höchste Auslastung der Grenzen dort, wo der Löser sie hält; 1.0000 = Grenze erreicht |
+| „abgetastet … (bis 0.191 % darueber, zwischen den Stuetzstellen)“ | zwischen den Stützstellen knapp über der Grenze; kleinerer `stuetzabstand` verringert das |
+| „COPP: Ueberschleifen an P1: Abweichung 0.0136 statt 0.0500 rad …“ | der Bogen passte nicht ganz zwischen die Nachbarpunkte und wurde kleiner |
+| „Kennwerte: Energie …, Momentvariation …, Zielwert …“ | Maßzahlen der Bahn zum Vergleich der Löser |
+
+### 7.5 An ROS 2 weitergeben
+
+Die Taste **An ROS 2...** öffnet ein kleines Fenster. Es gibt die zuletzt
+geplante Folge weiter – gleich, mit welchem Verfahren sie geplant wurde. Die
+Wege lassen sich einzeln an- und abwählen:
+
+| Weg | Standard | Was passiert |
+|---|---|---|
+| JointTrajectory auf Thema | an, `/urdf_gui/geplante_bahn` | die Bahn als `trajectory_msgs/JointTrajectory` (Achsen, Zeiten, Lagen, Geschwindigkeiten); wer sich später anmeldet, bekommt die letzte Bahn noch |
+| FollowJointTrajectory an Aktion | aus, `/joint_trajectory_controller/follow_joint_trajectory` | die Bahn als Ziel an einen Controller (ros2_control); der Bericht meldet Annahme und Ergebnis (`SUCCESSFUL` oder den Fehler) |
+| DisplayTrajectory für RViz | an, `/display_planned_path` | RViz zeigt die Bahn mit der Anzeige „Trajectory“ als Animation mit Spur |
+
+Gesendet werden die beweglichen Achsen ohne gekoppelte (Mimic-)Achsen. Über
+`/joint_states` – also für die Anzeige in RViz wie beim Fahren – fährt
+weiterhin **Folge fahren**.
+
+::: anwenden
+In RViz die Anzeige **Trajectory** im Bereich „Displays“ anhaken (sie steht
+in `display2.rviz`, ist aber aus, damit RViz schneller startet). Dann im
+Folgenfenster **An ROS 2...** → **Senden**.
+:::
+
+::: fehler
+- **„Aktionsserver … antwortet nicht (5 s). Laeuft der Controller?“:** Unter
+  dem Namen läuft kein Controller; Namen prüfen mit `ros2 action list`.
+- **„… Ziel abgelehnt“ oder `INVALID_JOINTS`:** Der Controller kennt andere
+  Achsen als die Bahn.
+- **„DisplayTrajectory … 0 Abonnent(en)“:** RViz läuft nicht oder die Anzeige
+  „Trajectory“ ist aus.
+- **„ROS 2 laeuft nicht“:** Die Oberfläche wurde ohne ROS-Umgebung gestartet.
+:::
+
+### 7.6 Ohne Oberfläche: `copp_bahn.py`
+
+`copp_bahn.py` plant mit COPP ohne Oberfläche, schreibt die CSV und gibt die
+Bahn an ROS 2 weiter. Als Eingabe dient der Auftrag, den die Oberfläche für
+jede TOTG- und COPP-Folge unter `/tmp/urdf_gui_totg_*/auftrag.json` ablegt; er
+bleibt liegen, bis der nächste Auftrag beginnt oder die Oberfläche endet.
+Darin stehen Achsziele, Abschnitte, Overrides und die Parameterdatei mit den
+Grenzen.
+
+::: anwenden
+```bash
+cd ~/Display
+python3 copp_bahn.py --pruefen
+A=$(ls -td /tmp/urdf_gui_totg_*/auftrag.json | head -1)   # jüngster Auftrag
+
+python3 copp_bahn.py planen $A                              # TOPP3-SOCP, CSV nach TCP_Fahrten/
+python3 copp_bahn.py planen $A --loeser COPP3-SOCP --w-energie 0.3
+python3 copp_bahn.py planen $A --loeser TOPP3-LP --path-tolerance 0.02 --override-v 50
+```
+
+Mit `source /opt/ros/<distro>/setup.bash` geht die Bahn danach gleich weiter:
+
+```bash
+python3 copp_bahn.py planen $A --ros thema,anzeige
+python3 copp_bahn.py senden TCP_Fahrten/plan_copp_topp3_socp_….csv --ros aktion \
+    --aktion /joint_trajectory_controller/follow_joint_trajectory
+python3 copp_bahn.py senden TCP_Fahrten/plan_totg_….csv --ros gelenke --tempo 0.5
+```
+:::
+
+| Option | Bedeutung |
+|---|---|
+| `--loeser`, `--path-tolerance`, `--resample-dt`, `--stuetzabstand`, `--w-energie`, `--w-ruckvar`, `--iterationen` | wie die Felder im Folgenfenster |
+| `--runden N`, `--ziel-rel X` | Verfeinerung zwischen den Stützstellen: höchstens N Runden (Standard 5, 0 = aus), erlaubte Überschreitung X (Standard 0.005) |
+| `--override-v`, `--override-a` | Overrides in Prozent, statt der Werte im Auftrag |
+| `--csv DATEI`, `--keine-csv` | Ziel der CSV (Standard `TCP_Fahrten/plan_copp_<loeser>_<zeit>.csv`) |
+| `--antwort DATEI` | die vollständige Antwort des Rechners als JSON ablegen (auch mit Beschleunigung und Ruck je Punkt) |
+| `--tcp LINK`, `--urdf DATEI`, `--drehkonvention` | für die CSV; sonst Tip der Gruppe und URDF aus der Parameterdatei, ZYX |
+| `--ros WEGE` | `thema`, `aktion`, `anzeige`, `gelenke`, durch Komma getrennt |
+| `--thema`, `--aktion`, `--tempo` | Name des Themas, der Aktion; Zeitfaktor beim Abspielen |
+
+`senden` nimmt jede CSV der Oberfläche, auch von Pilz, TOTG und Intrinsic,
+oder eine mit `--antwort` abgelegte Antwort. Der Weg `gelenke` spielt die
+Bahn in Echtzeit über `/joint_states` ab; das darf nicht neben der laufenden
+Oberfläche geschehen, die selbst `/joint_states` sendet. Ohne Oberfläche
+braucht RViz dafür einen `robot_state_publisher`, der aus `/joint_states` die
+Frames rechnet:
+
+```bash
+ros2 run robot_state_publisher robot_state_publisher \
+    --ros-args -p robot_description:="$(cat bmKinematic.urdf)"
+```
+
+Die CSV von `copp_bahn.py` hat dasselbe Format wie der Export der Oberfläche
+und lässt sich in der Bahnansicht neben anderen Bahnen öffnen (Abschnitt 9).
 
 ## 8 Fenster „URDF bearbeiten“
 
@@ -1315,6 +1532,13 @@ aktive Bahn), Laden/Speichern als JSON; Doppelklick schaltet die Sichtbarkeit.
 | „Intrinsic verrundet die ganze Kurve mit einem Wert …“ | verschiedene Radien > 0 zwischen LIN-Zeilen | einen gemeinsamen Radius verwenden |
 | „TOTG/Intrinsic braucht die Parameterdatei des laufenden move_group …“ | `move_group` fehlt oder ist veraltet | Neu starten |
 | „Intrinsic-Wrapper nicht ausfuehrbar …“ | `INTRINSIC_WRAPPER` nicht gesetzt, Pfad falsch oder Ausführrecht fehlt | Abschnitt 2.5: Pfad setzen, `chmod +x`; für einen Start auch `intrinsic_wrapper:=…` |
+| „copp_wrapper nicht ausfuehrbar …“ | Ausführrecht fehlt oder `COPP_WRAPPER` zeigt ins Leere | Abschnitt 2.5: `chmod +x copp_wrapper/bin/copp_wrapper`; `echo $COPP_WRAPPER` |
+| „Achsgrenzen nicht lesbar: Gelenk … ohne Ruckgrenze …“ | Spalte `jerk` der Achsgrenzen leer | Bewegungsparameter → Achsgrenzen → `jerk` eintragen, Neu starten |
+| „COPP: … fand keine Loesung …“ | Grenzen und Bahn vertragen sich nicht, oder der Löser kam nicht zum Ende | `stuetzabstand` vergrößern, anderen Löser versuchen; Ausgabe des Rechners steht darunter |
+| „… lieferte ein unbrauchbares Profil …“ / „Zeitgesetz … numerisch instabil“ / „(ds/dt)^2 < 0“ | meist TOPP3-LP nahe einem Halt | TOPP3-SOCP oder COPP3-SOCP wählen |
+| „zwischen den Stuetzstellen bis … % ueber einer Grenze“ | Rest nach der Verfeinerung | kleineren `stuetzabstand`; mit `copp_bahn.py` auch `--runden` erhöhen |
+| „Wegpunkt … liegt innerhalb eines Abschnitts, hat aber kein Ueberschleifen“ | Abschnitte passen nicht zu den Radien (nur bei Aufträgen von Hand) | Radius 0 nur an Abschnittsgrenzen |
+| „An ROS 2: Aktionsserver … antwortet nicht …“ | kein Controller unter diesem Namen | Abschnitt 7.5 |
 | „Halte-Taster nimmt nicht an: es wird noch gebremst …“ | Bremsrampe läuft | kurz warten, neu drücken |
 | „Drehkonvention nicht umgeschaltet: eine Aufzeichnung laeuft“ | Aufzeichnung aktiv | Aufzeichnung anhalten |
 | „Keine TF-Ausgabe seit … s“ | TF angehalten oder ROS-Takt gestört | Haken „TF senden“ prüfen; sonst Programm neu starten |
@@ -1346,10 +1570,11 @@ Den Aufbau des Projektordners zeigt Abschnitt 2.7.
 | `bmKinematic.urdf` | Standardmodell des Launch-Skripts |
 | `URDF_Speicher/` | automatische Sicherungen überschriebener URDF-Stände |
 | `TCP_Fahrten/bahn_*.csv` | aufgezeichnete Fahrten |
-| `TCP_Fahrten/plan_*.csv` | geplante Bahnen aus dem Folgenfenster |
+| `TCP_Fahrten/plan_*.csv` | geplante Bahnen aus dem Folgenfenster; `plan_copp_*` auch aus `copp_bahn.py` |
 | `Übergabe/Bahnen/` | Punktliste (`bahn_punktliste.txt`) und ausgewählte Intrinsic-Bahnen (`plan_intrinsic_*.csv`) zur Übergabe |
 | `/tmp/urdf_gui_moveit_*/move_group.log` | Ausgabe von `move_group` (für die Fehlersuche) |
-| `/tmp/urdf_gui_totg_*/totg.log` | Ausgabe des letzten TOTG-/Intrinsic-Rechners |
+| `/tmp/urdf_gui_totg_*/totg.log` | Ausgabe des letzten TOTG-/Intrinsic-/COPP-Rechners |
+| `/tmp/urdf_gui_totg_*/copp_lauf_*/` | Auftrag und Antwort des `copp_wrapper` (`wrapper_auftrag.json`, `wrapper_antwort.json`) |
 | `archiv/` | frühere Programmfassungen; für den Betrieb nicht nötig |
 
 Wer Modell, Sicherungen oder Bahnen woanders haben möchte, setzt vor dem Start
@@ -1367,14 +1592,15 @@ eine Umgebungsvariable, z. B. `export URDF_GUI_BAHNEN=~/messungen`:
 
 | Bereich | Einschränkung | Ausweg |
 |---|---|---|
-| Roboter | Gefahren wird nur virtuell in RViz2. Ein echter Roboter oder ein Controller (ros2_control) wird nicht angesteuert. | – |
+| Roboter | Gefahren wird nur virtuell in RViz2. Eine geplante Folge lässt sich seit 2.5 als FollowJointTrajectory an einen Controller (ros2_control) geben (Abschnitt 7.5); an einem echten Roboter ist das nicht erprobt. | – |
 | Fahrart CIRC | In der Punktliste fehlt ein Feld für den Hilfspunkt, im Fahrfenster ein Zwischenpunkt; CIRC scheitert deshalb immer. | Kreisbogen aus LIN-Punkten mit Überschleifen annähern |
 | Reiter „Kartesisch“ | „Go“ prüft nur die Eingabe und bewegt nichts. | „Ins Fahrfenster“ |
 | Punktliste | kein Laden und Speichern als Datei; beim Schließen des Fensters ist die Liste weg, beim nächsten Öffnen steht wieder das Beispiel. | Text über die Zwischenablage in eine Textdatei sichern |
 | Umgebung | Hindernisse (Tisch, Maschine, Zaun) kennt die Planung nicht; geprüft wird nur der Roboter gegen sich selbst. Die „Räume“ der Bahnansicht dienen nur der Darstellung. | Bahn in der Bahnansicht mit Räumen vergleichen |
 | Modell | eine Planning Group (`manipulator`) als Kette; die SRDF wird immer neu erzeugt, eine eigene SRDF lässt sich nicht laden. | – |
 | TOTG | LIN wirkt nicht (Gerade im Joint Space), ein Override für die ganze Folge, der Radius der Punktliste wird nicht gelesen. | Pilz oder Intrinsic für kartesische Bahnen |
-| Intrinsic | kein Jerk-Limit, keine Kollisionsprüfung, ein Verrundungsradius für alle LIN-Ecken, keine Grenze für die Drehgeschwindigkeit des TCP | Jerk und Kollision mit Pilz gegenprüfen |
+| Intrinsic | kein Jerk-Limit, keine Kollisionsprüfung, ein Verrundungsradius für alle LIN-Ecken, keine Grenze für die Drehgeschwindigkeit des TCP | Jerk mit COPP, Kollision mit Pilz gegenprüfen |
+| COPP | Gerade im Joint Space (LIN wirkt nicht), keine Kollisionsprüfung, keine Grenzen am TCP, Punktmasse statt Dynamik; zwischen den Stützstellen kann eine Grenze knapp überschritten werden (gemeldet) | kleinerer `stuetzabstand`; für kartesische Bahnen Pilz oder Intrinsic |
 
 ### 13.2 Ausblick
 
@@ -1382,10 +1608,13 @@ Die folgende Einteilung ist ein Vorschlag aus der Durchsicht des Codes
 (Oktober 2026), keine Zusage. Jede Stufe bekäme eigene Tests ohne ROS, nach
 dem Vorbild der vorhandenen.
 
+2.4 und 2.5 brachten statt dessen Humble/Jazzy bzw. COPP und „An ROS 2“; die
+Vorschläge rücken entsprechend nach.
+
 | Fassung (Vorschlag) | Inhalt | Aufwand |
 |---|---|---|
-| 2.4 | CIRC in der Punktliste mit einem Feld `hilf=X,Y,Z` für den Hilfspunkt; im Fahrfenster nur noch PTP und LIN; Taste „Go“ streichen, „Ins Fahrfenster“ wird die Haupttaste; Punktlisten laden und speichern | klein bis mittel |
-| 2.5 | Intrinsic messen: fertige Bahn auf Kollision prüfen und das Ergebnis in Bericht und CSV schreiben; Jerk je Achse ausrechnen und gegen die Joint Limits melden; Verrundung je Ecke statt eines Radius für alle | mittel |
+| 2.6 | CIRC in der Punktliste mit einem Feld `hilf=X,Y,Z` für den Hilfspunkt; im Fahrfenster nur noch PTP und LIN; Taste „Go“ streichen, „Ins Fahrfenster“ wird die Haupttaste; Punktlisten laden und speichern | klein bis mittel |
+| 2.7 | Intrinsic messen: fertige Bahn auf Kollision prüfen und das Ergebnis in Bericht und CSV schreiben; Jerk je Achse ausrechnen und gegen die Joint Limits melden; Verrundung je Ecke statt eines Radius für alle | mittel |
 | 3.0 | Intrinsic begrenzen: Grenze für die Drehgeschwindigkeit des TCP (Änderung im Wrapper, neuer Wrapper- und Auftragsstand); Variante „Intrinsic + Ruckig“ mit Jerk-Glättung | hoch |
 | offen | Ansteuerung eines echten Roboters über ros2_control; Hindernisse in der Planning Scene; einheitliche Namen im Code (Teil I, Abschnitt 1.2) | – |
 
@@ -1508,3 +1737,71 @@ install -m 755 bazel-bin/intrinsic_toppra_wrapper/intrinsic_toppra_wrapper \
   (getestet).
 - Intrinsic Core (Apache 2.0) bleibt unverändert; der Wrapper ist eigener Code
   und nutzt dessen Bibliotheken nur als Abhängigkeiten.
+
+## Anhang C · COPP-Wrapper selbst bauen (Rust) {#anhang-copp-bauen .unnumbered .anhang}
+
+Zusatz zu Abschnitt 2.5. Für die normale Installation nicht nötig, denn das
+Projekt enthält den `copp_wrapper` fertig gebaut. Selbst bauen muss man nur,
+wenn jemand die Quellen unter `copp_wrapper/src/` ändert oder eine andere
+Fassung der Crate `copp` einsetzen will. Das Ergebnis kommt ins Projekt und
+wird von dort wie in Abschnitt 2.5 genutzt.
+
+Gebraucht werden Rust ab 1.88 und Zugang zu crates.io; welche Fassungen der
+Abhängigkeiten genommen werden, legt `copp_wrapper/Cargo.lock` fest, die Crate
+`copp` selbst ist in `Cargo.toml` auf genau 0.2.2 festgelegt. Platzbedarf rund
+1,5 GB (Rust und Bauordner). Gebaut und geprüft wurde mit Rust 1.100.1 unter
+Ubuntu 22.04.
+
+::: anwenden
+```bash
+# Rust installieren (einmal; legt ~/.rustup und ~/.cargo an)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+
+# bauen und testen
+cd ~/Display/copp_wrapper
+cargo build --release
+cargo test --release
+```
+:::
+
+::: pruefen
+```bash
+target/release/copp_wrapper --pruefen
+```
+
+Die Prüfung muss dieselbe Ausgabe zeigen wie in Abschnitt 2.5, nach einer
+Änderung am Auftragsformat mit neuem Stand. `cargo test` endet mit
+`test result: ok. 16 passed`.
+:::
+
+::: anwenden
+Erst nach erfolgreicher Prüfung ins Projekt übernehmen:
+
+```bash
+install -m 755 target/release/copp_wrapper bin/copp_wrapper
+```
+:::
+
+::: fehler
+- **„rustc 1.xx is not supported by the following package: copp“:** Rust ist
+  älter als 1.88; `rustup update stable`.
+- **„failed to get `copp` as a dependency“ oder ähnliche Netzfehler:** Kein
+  Zugang zu crates.io; Proxy oder Netz prüfen.
+- **`cargo: command not found`:** `source "$HOME/.cargo/env"` fehlt (oder
+  ein neues Terminal öffnen).
+:::
+
+**Hinweise:**
+
+- Ändert sich das Auftragsformat, `STAND` in `copp_wrapper/src/auftrag.rs` und
+  `WRAPPER_STAND` in `copp_rechner.py` gemeinsam erhöhen.
+- Der Bauordner `copp_wrapper/target/` steht in `.gitignore`. Das Programm in
+  `bin/` wird mit seinem Ausführrecht eingecheckt; mit dem Windows-git:
+  `git update-index --chmod=+x copp_wrapper/bin/copp_wrapper`.
+- Gebaut wird für x86-64 allgemein, nicht für den Prozessor des Bau-Rechners
+  (kein `target-cpu=native`). So läuft das Programm auf jedem Rechner mit
+  Ubuntu 22.04 oder 24.04.
+- Die Crate `copp` (MIT) bleibt unverändert; der Wrapper ist eigener Code und
+  ruft sie nur auf. Wer die Rechnung im Detail nachlesen will: Teil I,
+  Abschnitt 5.11.

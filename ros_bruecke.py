@@ -21,7 +21,14 @@ from bahn import (IK_TIMEOUT_MARGIN_S, JOB_RATE_HZ, SPIN_ERROR_LIMIT)
 
 # Muss zu MODUL_STAENDE in urdf_gui.py passen.
 # 2: _send_sequence nimmt nur noch Achsziele (Lage-Zweig entfernt).
-STAND = 2
+# 3: request_uebergabe -- geplante Folge an ROS 2 (JointTrajectory,
+#    FollowJointTrajectory, DisplayTrajectory), siehe bahn_uebergabe.
+STAND = 3
+
+# Seit Stand 3. So lange darf ein Aktionsserver brauchen, bis er nach dem
+# Anlegen des Clients entdeckt ist. Gewartet wird im Auftragstakt, nicht
+# blockierend.
+AKTION_SUCHEN_S = 5.0
 
 
 # ==========================================================================
@@ -88,6 +95,15 @@ class RosBridge:
         # wartet die Ablaufsteuerung auf eine Antwort, die sie unter falschem
         # Namen bereits bekommen hat.
         self._pending = None
+        # Seit Stand 3: Weitergabe an ROS 2. Publisher bleiben stehen, damit
+        # ein spaeter Abonnent (TRANSIENT_LOCAL) die letzte Bahn noch
+        # bekommt. Aktionsclients je Name; Ziele, deren Server noch nicht
+        # entdeckt ist, warten in _aktion_wartend; angenommene Ziele bleiben
+        # in _aktion_griffe referenziert, bis ihr Ergebnis da ist.
+        self._uebergabe_pubs = {}
+        self._aktion_clients = {}
+        self._aktion_wartend = []
+        self._aktion_griffe = []
         self._stop = threading.Event()
         self._reset_wanted = False                     # zwischen zwei Durchlaeufen
         self._spin_errors = 0
@@ -339,6 +355,18 @@ class RosBridge:
         """
         self._jobs.append(("sequence", dict(payload)))
 
+    def request_uebergabe(self, payload):
+        """Aus dem GUI-Thread (seit Stand 3). Die geplante Folge an ROS 2.
+
+        payload: wege (Auswahl aus "thema", "aktion", "anzeige"), gelenke,
+        punkte [(t, lagen, tempi, beschl)] wie bahn_uebergabe.aus_folge,
+        thema, aktion, model_id, start {gelenk: wert} samt Mimic. Nur Zahlen
+        und Zeichenketten; die Nachrichten entstehen drueben. Antworten
+        kommen als ("uebergabe", {"weg", "ok", "text"}) in results -- eine
+        je Weg, bei der Aktion eine fuer die Annahme und eine fuers Ergebnis.
+        """
+        self._jobs.append(("uebergabe", dict(payload)))
+
     def _guard(self, name, function):
         """Einen Callback so aufrufen, dass er den Takt nicht mitreissen kann.
 
@@ -369,12 +397,14 @@ class RosBridge:
     def _on_jobs(self):
         """Laeuft im Executor-Thread. Holt einen Auftrag und stellt ihn."""
         self._check_pending()
+        self._aktion_pruefen()
         try:
             kind, payload = self._jobs.popleft()
         except IndexError:
             return
         sender = {"plan": self._send_plan, "ik": self._send_ik,
-                  "sequence": self._send_sequence}.get(kind)
+                  "sequence": self._send_sequence,
+                  "uebergabe": self._send_uebergabe}.get(kind)
         if sender is None:
             return
         # Die Nummer des Auftrags reist mit. Sie ist der einzige Weg, auf dem
@@ -387,6 +417,129 @@ class RosBridge:
             self._pending = None
             self.results.append((kind, {"tag": tag,
                                         "error": f"Auftrag fehlgeschlagen: {exc}"}))
+
+    # -- Weitergabe an ROS 2 (seit Stand 3) -------------------------------
+
+    def _uebergabe_melden(self, weg, ok, text):
+        self.results.append(("uebergabe", {"weg": weg, "ok": bool(ok),
+                                           "text": str(text)}))
+
+    def _send_uebergabe(self, payload):
+        """Laeuft im Executor-Thread. Wirft nie: eine Ausnahme hier liesse
+        _on_jobs eine offene Planungsanfrage verwerfen, die damit nichts zu
+        tun hat. Jeder Weg meldet sich einzeln."""
+        import bahn_uebergabe as U
+        try:
+            gelenke = [str(g) for g in payload["gelenke"]]
+            punkte = [tuple(p) for p in payload["punkte"]]
+            U.pruefe_punkte(gelenke, punkte)
+        except Exception as exc:
+            self._uebergabe_melden("alle", False, f"Bahn nicht weiterzugeben: {exc}")
+            return
+        dauer = punkte[-1][0]
+        for weg in payload.get("wege") or ():
+            try:
+                if weg == "thema":
+                    from trajectory_msgs.msg import JointTrajectory
+                    name = str(payload.get("thema") or U.THEMA_STANDARD)
+                    pub = self._uebergabe_pub(JointTrajectory, name)
+                    pub.publish(U.joint_trajectory(gelenke, punkte))
+                    self._uebergabe_melden(
+                        weg, True,
+                        f"JointTrajectory auf {name}: {len(punkte)} Punkte, "
+                        f"{dauer:.3f} s, {pub.get_subscription_count()} "
+                        f"Abonnent(en)")
+                elif weg == "anzeige":
+                    from moveit_msgs.msg import DisplayTrajectory
+                    if payload.get("srdf"):
+                        from std_msgs.msg import String
+                        self._uebergabe_pub(String, U.SRDF_THEMA).publish(
+                            String(data=str(payload["srdf"])))
+                    pub = self._uebergabe_pub(DisplayTrajectory, U.ANZEIGE_THEMA)
+                    pub.publish(U.display_trajectory(
+                        gelenke, punkte, payload.get("model_id", ""),
+                        dict(payload.get("start") or {})))
+                    hoerer = pub.get_subscription_count()
+                    self._uebergabe_melden(
+                        weg, True,
+                        f"DisplayTrajectory auf {U.ANZEIGE_THEMA}: "
+                        f"{hoerer} Abonnent(en)"
+                        + ("" if hoerer else " -- in RViz die Anzeige "
+                           "'Trajectory' auf dieses Thema setzen"))
+                elif weg == "aktion":
+                    self._aktion_einreihen(
+                        str(payload.get("aktion") or U.AKTION_STANDARD),
+                        gelenke, punkte)
+                else:
+                    self._uebergabe_melden(weg, False, f"Unbekannter Weg {weg}")
+            except Exception as exc:
+                self._uebergabe_melden(weg, False, f"{weg}: {exc}")
+
+    def _uebergabe_pub(self, typ, name):
+        import bahn_uebergabe as U
+        schluessel = (typ.__name__, name)
+        pub = self._uebergabe_pubs.get(schluessel)
+        if pub is None:
+            pub = self.node.create_publisher(typ, name, U.qos_dauerhaft())
+            self._uebergabe_pubs[schluessel] = pub
+        return pub
+
+    def _aktion_einreihen(self, name, gelenke, punkte):
+        """Client anlegen (einmal je Name) und das Ziel vormerken. Gesendet
+        wird im Auftragstakt, sobald der Server entdeckt ist."""
+        import bahn_uebergabe as U
+        from rclpy.action import ActionClient
+        from control_msgs.action import FollowJointTrajectory
+        client = self._aktion_clients.get(name)
+        if client is None:
+            client = ActionClient(self.node, FollowJointTrajectory, name)
+            self._aktion_clients[name] = client
+        self._aktion_wartend.append(
+            (client, name, U.follow_goal(gelenke, punkte), punkte[-1][0],
+             time.monotonic() + AKTION_SUCHEN_S))
+
+    def _aktion_pruefen(self):
+        """Im Auftragstakt: vorgemerkte Ziele senden oder nach der Frist
+        als Fehler melden. Wartet nie."""
+        offen = []
+        for client, name, ziel, dauer, frist in self._aktion_wartend:
+            if client.server_is_ready():
+                zukunft = client.send_goal_async(ziel)
+                zukunft.add_done_callback(
+                    lambda f, n=name, d=dauer: self._guard(
+                        "Aktion", lambda: self._on_ziel_antwort(f, n, d)))
+            elif time.monotonic() > frist:
+                self._uebergabe_melden(
+                    "aktion", False,
+                    f"Aktionsserver {name} antwortet nicht "
+                    f"({AKTION_SUCHEN_S:g} s). Laeuft der Controller?")
+            else:
+                offen.append((client, name, ziel, dauer, frist))
+        self._aktion_wartend = offen
+
+    def _on_ziel_antwort(self, zukunft, name, dauer):
+        griff = zukunft.result()
+        if griff is None or not griff.accepted:
+            self._uebergabe_melden("aktion", False, f"{name}: Ziel abgelehnt")
+            return
+        self._aktion_griffe.append(griff)
+        self._uebergabe_melden("aktion", True,
+                               f"{name}: Ziel angenommen, Bahn {dauer:.3f} s "
+                               f"wird gefahren")
+        griff.get_result_async().add_done_callback(
+            lambda f: self._guard("Aktion",
+                                  lambda: self._on_aktion_ergebnis(f, name, griff)))
+
+    def _on_aktion_ergebnis(self, zukunft, name, griff):
+        import bahn_uebergabe as U
+        if griff in self._aktion_griffe:
+            self._aktion_griffe.remove(griff)
+        antwort = zukunft.result()
+        if antwort is None:
+            self._uebergabe_melden("aktion", False, f"{name}: kein Ergebnis")
+            return
+        ok, text = U.aktion_ergebnis_text(antwort.result)
+        self._uebergabe_melden("aktion", ok, f"{name}: {text}")
 
     def _drop_client(self, reason):
         """Client wegwerfen und eine offene Anfrage als Fehler abschliessen."""

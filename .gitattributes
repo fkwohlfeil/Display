@@ -13,9 +13,13 @@ BUILD    text eol=lf
 *.md     text eol=lf
 *.css    text eol=lf
 *.svg    text eol=lf
+*.rs     text eol=lf
+*.toml   text eol=lf
+Cargo.lock text eol=lf
 
 # CSV-Bahnen bleiben, wie sie sind (teils CRLF): keine Regel.
 
 # Fertig gebautes Programm und PDF nie als Text behandeln
 intrinsic_toppra_wrapper/bin/* binary
+copp_wrapper/bin/* binary
 *.pdf    binary

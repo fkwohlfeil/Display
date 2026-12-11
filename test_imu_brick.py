@@ -14,6 +14,9 @@ import csv
 import math
 import os
 import random
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -79,6 +82,12 @@ class Umrechnung(unittest.TestCase):
         w = ib.brick_werte(*roh(quat=(0, 0, 0, 0)))
         self.assertFalse(w["hat_q"])
         self.assertEqual(w["q"], (0.0, 0.0, 0.0, 1.0))
+
+    def test_magnetometer_aus(self):
+        # Fusion ohne Magnetometer: das echte Brick liefert genau (0, 0, 0).
+        self.assertFalse(ib.brick_werte(*roh(mag=(0, 0, 0)))["hat_mag"])
+        self.assertTrue(ib.brick_werte(*roh(mag=(0, 0, 5)))["hat_mag"])
+        self.assertTrue(ib.brick_werte(*roh())["hat_mag"])
 
     def test_periode(self):
         self.assertEqual(ib.periode_ms(100), 10)
@@ -173,12 +182,34 @@ class Verbindung(unittest.TestCase):
         self.assertEqual(leser.zustand, "liest")
         self.assertEqual(leser.fusion_ist, 2)
         self.assertEqual(leser.hinweis, "")
+        # Wie am echten Brick: Lage ja, Magnetometer aus.
+        self.assertTrue(warte(lambda: len(self.daten) >= 3))
+        self.assertTrue(self.daten[-1]["hat_q"])
+        self.assertFalse(self.daten[-1]["hat_mag"])
+        self.assertIn(("kalibrierung_magnetometer", "0"), leser.status()[2])
 
     def test_fusion_aus_keine_lage(self):
         leser = self.baue(uid="SimIMU", fusion="aus")
         leser.takt(jetzt=0.0)
         self.assertTrue(warte(lambda: len(self.daten) >= 3))
         self.assertFalse(self.daten[-1]["hat_q"])
+        # Ohne Fusion kommen die Rohwerte des Magnetometers weiter.
+        self.assertTrue(self.daten[-1]["hat_mag"])
+
+    def test_fehler_im_rueckruf_haelt_die_daten_nicht_an(self):
+        """Tinkerforge faengt keine Ausnahmen im Rueckruf-Thread: eine
+        einzige beendete ihn. BrickLeser faengt sie und meldet einmal."""
+        def kaputt(_werte):
+            raise RuntimeError("Failed to publish: publisher's context is "
+                               "invalid")
+        leser = self.baue(uid="SimIMU")
+        leser.bei_daten = kaputt
+        leser.takt(jetzt=0.0)
+        self.assertTrue(warte(lambda: leser.anzahl >= 20),
+                        "Rueckruf-Thread nach der ersten Ausnahme beendet")
+        fehler = [text for stufe, text in self.meldungen if stufe == "error"]
+        self.assertEqual(len(fehler), 1)
+        self.assertIn("context is invalid", fehler[0])
 
     def test_brickd_fehlt(self):
         leser = self.baue(tf=ib.simulation(erreichbar=False))
@@ -327,6 +358,73 @@ class MitRos(unittest.TestCase):
             knoten.beenden()
             executor.remove_node(knoten)
             knoten.destroy_node()
+
+    def test_ohne_magnetometer_kein_magnetfeld(self):
+        """Fusion ohne Magnetometer: imu/mag bleibt still, statt ein Feld von
+        null zu melden. Lage und Schwere kommen weiter."""
+        from geometry_msgs.msg import Vector3Stamped
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import Imu, MagneticField
+        knoten = ib.baue_knoten(ib.simulation(zufall=random.Random(4)),
+                                {"rate_hz": 100.0,
+                                 "fusion": "ohne_magnetometer"})
+        zaehler = rclpy.create_node("imu_test_zaehler")
+        anzahl = {"data": 0, "mag": 0, "gravity": 0}
+        for typ, endung in ((Imu, "data"), (MagneticField, "mag"),
+                            (Vector3Stamped, "gravity")):
+            zaehler.create_subscription(
+                typ, f"/imu/{endung}",
+                lambda _msg, e=endung: anzahl.__setitem__(e, anzahl[e] + 1),
+                qos_profile_sensor_data)
+        executor = SingleThreadedExecutor()
+        executor.add_node(knoten)
+        executor.add_node(zaehler)
+        try:
+            ende = time.monotonic() + 6.0
+            while time.monotonic() < ende and anzahl["data"] < 60:
+                executor.spin_once(timeout_sec=0.05)
+            self.assertEqual(knoten.leser.fusion_ist, 2)
+            self.assertGreaterEqual(anzahl["data"], 60)
+            self.assertGreater(anzahl["gravity"], 30)
+            self.assertEqual(anzahl["mag"], 0)
+        finally:
+            knoten.beenden()
+            for n in (knoten, zaehler):
+                executor.remove_node(n)
+                n.destroy_node()
+
+
+@unittest.skipUnless(MIT_ROS, "rclpy fehlt (setup.bash sourcen)")
+class Beenden(unittest.TestCase):
+    """Der Knoten als Prozess: SIGINT und SIGTERM beenden ihn sauber, auch
+    waehrend Daten kommen. 1000 Hz, damit der Wettlauf zwischen Senden und
+    Herunterfahren des Kontexts oft genug eintritt (unter Humble wirft dann
+    publish oder spin RCLError)."""
+
+    def test_signal_beendet_sauber(self):
+        skript = os.path.join(os.path.dirname(os.path.abspath(ib.__file__)),
+                              "imu_brick_knoten.py")
+        signale = (signal.SIGTERM, signal.SIGTERM, signal.SIGTERM,
+                   signal.SIGINT)
+        knoten = [subprocess.Popen(
+            [sys.executable, skript, "--simulieren", "--hz", "1000"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for _s in signale]
+        try:
+            time.sleep(2.5)                      # gefunden, Daten laufen
+            for k, s in zip(knoten, signale):
+                k.send_signal(s)
+            for k, s in zip(knoten, signale):
+                ausgabe, _ = k.communicate(timeout=10)
+                with self.subTest(signal=s.name):
+                    self.assertIn("liest IMU Brick 2.0 SimIMU", ausgabe)
+                    self.assertNotIn("Traceback", ausgabe)
+                    self.assertEqual(k.returncode, 0, ausgabe[-800:])
+        finally:
+            for k in knoten:
+                if k.poll() is None:
+                    k.kill()
+                    k.wait()
 
 
 if __name__ == "__main__":

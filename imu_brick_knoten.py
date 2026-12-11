@@ -10,7 +10,7 @@
 Seit 2.6. Liest das Brick ueber den Brick Daemon (brickd) und sendet:
 
     imu/data                 sensor_msgs/Imu                   Lage, Drehrate, Beschleunigung
-    imu/mag                  sensor_msgs/MagneticField         Magnetfeld in Tesla
+    imu/mag                  sensor_msgs/MagneticField         Magnetfeld in Tesla (nicht ohne Magnetometer)
     imu/temperature          sensor_msgs/Temperature           Temperatur im BNO055, Grad C
     imu/linear_acceleration  geometry_msgs/Vector3Stamped      Beschleunigung ohne Schwere, m/s2
     imu/gravity              geometry_msgs/Vector3Stamped      Schwerevektor, m/s2
@@ -32,7 +32,9 @@ imu_link unter tool0 mit dem Einbauversatz.
 Fusion. Mit Magnetometer (Vorgabe des Bricks) ist die Lage absolut, bezogen
 auf magnetisch Nord. Am Roboterflansch stoeren Motoren, Bremsen und Stahl
 das Magnetfeld; --fusion ohne_magnetometer gibt dann die verlaesslichere
-Lage, allerdings relativ zum Einschalten. --fusion unveraendert (Vorgabe)
+Lage, allerdings relativ zum Einschalten. Der BNO055 schaltet das
+Magnetometer dann ganz ab und liefert Nullen; imu/mag bleibt in dieser Art
+still, statt ein Feld von null zu melden. --fusion unveraendert (Vorgabe)
 laesst das Brick, wie es ist.
 
 Verbindung. Der Knoten laeuft weiter, wenn brickd fehlt oder das Brick
@@ -121,7 +123,11 @@ def brick_werte(acceleration, magnetic_field, angular_velocity, euler_angle,
 
     q ist (x, y, z, w) wie in ROS, das Brick liefert (w, x, y, z). Ist die
     Fusion aus, liefert es kein Quaternion (Nullen): hat_q ist dann False,
-    lineare Beschleunigung und Schwerevektor gelten ebenso nicht.
+    lineare Beschleunigung und Schwerevektor gelten ebenso nicht. In der
+    Fusion ohne Magnetometer ist das Magnetometer aus und das Feld genau
+    null (am echten Brick gemessen): hat_mag ist dann False. Dass ein echtes
+    Feld in allen drei Achsen zugleich genau null ist, kommt bei einer
+    Aufloesung von 1/16 uT praktisch nicht vor.
     """
     w, x, y, z = (float(c) for c in quaternion)
     n = math.sqrt(w * w + x * x + y * y + z * z)
@@ -130,6 +136,7 @@ def brick_werte(acceleration, magnetic_field, angular_velocity, euler_angle,
     return {
         "q": q,
         "hat_q": hat_q,
+        "hat_mag": any(int(c) != 0 for c in magnetic_field),
         "w": tuple(math.radians(c / DREHRATE_SKALA) for c in angular_velocity),
         "a": tuple(c / BESCHL_SKALA for c in acceleration),
         "lin": tuple(c / BESCHL_SKALA for c in linear_acceleration),
@@ -187,6 +194,7 @@ class BrickLeser:
         self.letzte_daten = None               # time.monotonic()
         self.werte = None                      # letzte brick_werte
         self.hinweis = ""
+        self._datenfehler = None               # zuletzt gemeldeter Fehler im Rueckruf
 
         self._ipcon = None
         self._brick = None
@@ -224,11 +232,24 @@ class BrickLeser:
             self._einstellen = True
 
     def _bei_allen_daten(self, *roh):
-        werte = brick_werte(*roh)
-        self.werte = werte
-        self.anzahl += 1
-        self.letzte_daten = time.monotonic()
-        self.bei_daten(werte)
+        # Der Rueckruf-Thread von Tinkerforge faengt keine Ausnahmen
+        # (ip_connection.callback_loop): eine einzige beendete ihn, und bis
+        # zum naechsten Verbinden kaeme kein Rueckruf mehr. Darum alles hier
+        # fangen und je Fehlertext nur einmal melden -- nicht 100-mal je s.
+        try:
+            werte = brick_werte(*roh)
+            self.werte = werte
+            self.anzahl += 1
+            self.letzte_daten = time.monotonic()
+            self.bei_daten(werte)
+        except Exception as exc:
+            text = f"Daten nicht verarbeitet: {exc}"
+            if text != self._datenfehler:
+                self._datenfehler = text
+                try:
+                    self.melden(text, "error")
+                except Exception:
+                    pass
 
     # -- Takt ---------------------------------------------------------------
 
@@ -583,12 +604,18 @@ def simulation(erreichbar=True, mit_imu=True, zufall=None):
             nick = math.degrees(math.asin(max(-1.0, min(1.0,
                                                          2 * (qw * y - z * x)))))
             fusion = self._fusion != 0
+            # Wie am echten Brick: ohne Magnetometer ist es aus (Nullen,
+            # Kalibrierung 0), die uebrigen Stufen stehen auf 3.
+            ohne_mag = self._fusion == 2
 
             def ganz(werte, skala):
                 return tuple(int(round(c * skala)) for c in werte)
 
+            kalib = 0b11111111 if fusion else 0b00111100
+            if ohne_mag:
+                kalib = 0b11111100
             return (ganz(beschl, BESCHL_SKALA),
-                    ganz(mag, MAGNET_SKALA),
+                    (0, 0, 0) if ohne_mag else ganz(mag, MAGNET_SKALA),
                     ganz((math.degrees(c) for c in w), DREHRATE_SKALA),
                     ganz((gier, roll, nick), EULER_SKALA) if fusion
                     else (0, 0, 0),
@@ -597,7 +624,7 @@ def simulation(erreichbar=True, mit_imu=True, zufall=None):
                     ganz(lin, BESCHL_SKALA) if fusion else (0, 0, 0),
                     ganz(schwere, BESCHL_SKALA) if fusion else (0, 0, 0),
                     31,
-                    0b11111111 if fusion else 0b00111100)
+                    kalib)
 
     return SimpleNamespace(IPConnection=IPConnection, BrickIMUV2=BrickIMUV2,
                            Error=Error, name="simulation")
@@ -680,7 +707,18 @@ def baue_knoten(tf, einstellung=None, name=KNOTEN):
                 log.info(text)
 
         def _senden(self, werte):
-            """Im Rueckruf-Thread von Tinkerforge. Ein Stempel fuer alle."""
+            """Im Rueckruf-Thread von Tinkerforge."""
+            try:
+                self._senden_jetzt(werte)
+            except Exception:
+                # Beim Beenden faehrt der Signal-Handler den Kontext
+                # herunter, waehrend noch Daten kommen: dann still. Sonst
+                # weiterreichen, BrickLeser meldet es.
+                if self.context.ok():
+                    raise
+
+        def _senden_jetzt(self, werte):
+            """Ein Stempel fuer alle Nachrichten eines Abtastschritts."""
             stempel = self.get_clock().now().to_msg()
             imu = Imu()
             imu.header.stamp = stempel
@@ -699,13 +737,14 @@ def baue_knoten(tf, einstellung=None, name=KNOTEN):
                 imu.orientation_covariance[0] = -1.0   # REP 145: keine Lage
             self.pub_imu.publish(imu)
 
-            mag = MagneticField()
-            mag.header = imu.header
-            (mag.magnetic_field.x, mag.magnetic_field.y,
-             mag.magnetic_field.z) = werte["mag"]
-            for i in (0, 4, 8):
-                mag.magnetic_field_covariance[i] = MAGNET_VAR
-            self.pub_mag.publish(mag)
+            if werte["hat_mag"]:               # ohne Magnetometer: Nullen
+                mag = MagneticField()
+                mag.header = imu.header
+                (mag.magnetic_field.x, mag.magnetic_field.y,
+                 mag.magnetic_field.z) = werte["mag"]
+                for i in (0, 4, 8):
+                    mag.magnetic_field_covariance[i] = MAGNET_VAR
+                self.pub_mag.publish(mag)
 
             temp = Temperature()
             temp.header = imu.header
@@ -787,6 +826,12 @@ def main(argv=None):
         rclpy.spin(knoten)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # SIGTERM: der Signal-Handler faehrt den Kontext herunter, waehrend
+        # spin noch wartet. Humble wirft dann mitunter RCLError ("context is
+        # not valid") statt ExternalShutdownException -- ein normales Ende.
+        if rclpy.ok():
+            raise
     finally:
         knoten.beenden()
         knoten.destroy_node()

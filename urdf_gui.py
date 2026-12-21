@@ -1,6 +1,34 @@
 #!/usr/bin/env python3
 """URDF anzeigen, Achsen vorgeben, Vorwaertskinematik rechnen, TF senden.
 
+2.6 zeigt im Entwurf, wie die Oberflaeche einen echten Roboter fuehren soll.
+
+    Fenster 'Echter Roboter', geoeffnet ueber das Abzeichen 'Betriebsart'
+    im Kopf. Betriebsart Simulation / Echter Roboter, Verbindung (Aktion
+    des Controllers, Ist-Thema), Ist-Werte je Achse, Auftrag in vier
+    Stufen (Startzustand pruefen, Vorschau in RViz, Bestaetigen, Fahren),
+    STOPP und Soll-Ist-Aufzeichnung. Die Tasten haben noch keine Funktion:
+    sie schalten nur roboter_freigabe.Freigabe weiter, und was daraus frei
+    oder ausgegraut folgt, steht allein dort. STOP im Hauptfenster und
+    eine dort laufende Fahrt sperren das Fahren. Das Hauptfenster selbst
+    bleibt unberuehrt -- TF und Schieberegler laufen wie bisher.
+
+    Fenster 'Sensoren' (Taste im Kopf). Liest, sendet nichts: sensor_msgs/
+    Imu der IMU am Flansch (Lage als Quaternion und in der
+    Anzeigekonvention, Drehrate, Beschleunigung samt Betrag), dazu die
+    Zusatzthemen des IMU-Knotens (Magnetfeld, Temperatur, Beschleunigung
+    ohne Schwere, Schwerevektor, Kalibrierung und Knotenstatus), und
+    sensor_msgs/JointState als Ist-Stellung der Achsen, mit Rate, Alter,
+    Sender und Abweichung gegen die Sollwerte der GUI. Themen einstellbar.
+    'Aufzeichnen' schreibt jede Nachricht in CSV (sensoren.Aufzeichnung):
+    IMU samt Zusatzwerten desselben Zeitstempels, Achsen in eigener Datei.
+    Gelesen wird in einem eigenen Knoten (sensoren.SensorLeser), nur
+    solange das Fenster offen ist; RosBridge bleibt auf Stand 3.
+
+    imu_brick_knoten.py: ROS-2-Knoten fuer das Tinkerforge IMU Brick 2.0
+    (Bosch BNO055) ueber brickd, mit --simulieren auch ohne Hardware. Zum
+    Pruefen mit einer beliebigen IMU-Nachricht: imu_testsender.py.
+
 2.5 stellt der Punktfolge COPP als viertes Verfahren zur Seite und gibt
 geplante Bahnen an ROS 2 weiter.
 
@@ -1329,6 +1357,8 @@ import bahn
 import totg_prozess
 import bahn_uebergabe
 import ros_bruecke
+import roboter_freigabe
+import sensoren
 
 MODUL_STAENDE = {
     einstellungen: 2,
@@ -1343,6 +1373,8 @@ MODUL_STAENDE = {
     totg_prozess: 2,
     bahn_uebergabe: 1,
     ros_bruecke: 3,
+    roboter_freigabe: 1,
+    sensoren: 1,
 }
 
 
@@ -1817,6 +1849,53 @@ class UrdfViewer(tk.Tk):
         self.uebergabe_aktion_var = tk.StringVar(
             value=bahn_uebergabe.AKTION_STANDARD)
         self.uebergabe_anzeige_an = tk.BooleanVar(value=True)
+        # Seit 2.6: Fenster 'Echter Roboter', Entwurf ohne Funktion. Der
+        # Zustand liegt in roboter_freigabe, hier nur die Anzeige.
+        self.roboter = roboter_freigabe.Freigabe()
+        self.roboter_window = None
+        self.roboter_abzeichen = None                  # Taste im Kopf
+        self.roboter_widgets = {}                      # Element -> [Widgets]
+        self.roboter_schritte = {}                     # Stufe -> (Taste, Text)
+        self.roboter_wege = {}                         # Sim-Weg -> Statustext
+        self.roboter_ist_table = None
+        self.roboter_verbunden_label = None
+        self.roboter_modus_var = tk.StringVar(value=self.roboter.modus)
+        self.roboter_zustand_var = tk.StringVar(value="")
+        self.roboter_hinweis_var = tk.StringVar(value="")
+        self.roboter_aktion_var = tk.StringVar(
+            value=roboter_freigabe.AKTION_ECHT)
+        self.roboter_ist_var = tk.StringVar(value=roboter_freigabe.IST_THEMA)
+        self.roboter_bahn_var = tk.StringVar(
+            value=roboter_freigabe.BAHNQUELLEN[0])
+        self.roboter_tol_var = tk.StringVar(
+            value=f"{roboter_freigabe.START_TOL_RAD:g}")
+        self.roboter_aufz_var = tk.BooleanVar(value=self.roboter.aufzeichnen)
+        # Andere Bahn oder Toleranz: Pruefung und Vorschau gelten nicht mehr.
+        # Einmal hier und nicht beim Fensterbau, sonst haengt jedes erneute
+        # Oeffnen einen weiteren Beobachter an.
+        for variable in (self.roboter_bahn_var, self.roboter_tol_var):
+            variable.trace_add("write", self._roboter_auftrag_geaendert)
+        # Seit 2.6: Fenster 'Sensoren'. Der Leser laeuft nur, solange das
+        # Fenster offen ist.
+        self.sensoren = sensoren.SensorLeser()
+        self.sensor_window = None
+        self.sensor_job = None                         # after-Kennung des Anzeigetakts
+        self.sensor_fehler = None                      # Text, wenn der Leser nicht laeuft
+        self.sensor_imu_var = tk.StringVar(value=sensoren.IMU_THEMA)
+        self.sensor_gelenk_var = tk.StringVar(value=sensoren.GELENK_THEMA)
+        self.sensor_anhalten = tk.BooleanVar(value=False)
+        self.sensor_zellen = {}                        # Schluessel -> tk.Label
+        self.sensor_sperrbar = []                      # waehrend der Aufzeichnung stumpf
+        self.sensor_knoten_label = None                # Status des IMU-Knotens
+        self.sensor_aufz_button = None
+        self.sensor_aufzeichnung = None                # sensoren.Aufzeichnung oder None
+        self.sensor_aufz_var = tk.StringVar(value="bereit")
+        self.sensor_hinweis_var = tk.StringVar(value="")
+        self.sensor_ordner_var = tk.StringVar(
+            value=sensoren.AUFZEICHNUNG_ORDNER)
+        self.sensor_status = {}                        # "imu"/"gelenke" -> (Status, Quelle)
+        self.sensor_table = None
+        self.sensor_abc_label = None
         self.session_var = tk.StringVar(value="Session  00:00:00:000")
         self.refresh_var = tk.StringVar(value="Last Refresh  --")
         self.edit_joint_var = tk.StringVar(value="")
@@ -2119,6 +2198,21 @@ class UrdfViewer(tk.Tk):
             side="left")
         ttk.Label(title, textvariable=self.info_var, style="Muted.TLabel").pack(
             side="left", padx=(16, 0), pady=(6, 0))
+        # Seit 2.6: Betriebsart, zugleich der Weg ins Fenster 'Echter Roboter'.
+        # Farbe und Text setzt _roboter_abzeichen.
+        self.roboter_abzeichen = tk.Button(
+            title, command=self._roboter_fenster, relief="flat", bd=0,
+            highlightthickness=0, cursor="hand2", padx=12, pady=4,
+            font=("TkDefaultFont", 9, "bold"))
+        self.roboter_abzeichen.pack(side="right", pady=(4, 0))
+        self._roboter_abzeichen()
+        # Seit 2.6: Sensorwerte lesen.
+        tk.Button(title, text="Sensoren...", command=self._sensoren_fenster,
+                  relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                  padx=12, pady=4, font=("TkDefaultFont", 9, "bold"),
+                  background=BUTTON, foreground=TEXT,
+                  activebackground=BUTTON_HOVER, activeforeground=TEXT).pack(
+            side="right", padx=(0, 8), pady=(4, 0))
 
         log = tk.Frame(inner, background=LOG_BG, bd=0, highlightthickness=1,
                        highlightbackground=BORDER)
@@ -3674,6 +3768,9 @@ class UrdfViewer(tk.Tk):
         # nebenher: es gibt genau eine Stelle, an der Bedienelemente scharf
         # werden, und das soll so bleiben.
         self._seq_locks()
+        # Seit 2.6: das Fenster 'Echter Roboter' haengt am STOP und an einer
+        # laufenden Fahrt -- beides sperrt dort das Fahren.
+        self._roboter_locks()
 
         # Der Halte-Taster plant selbst, er braucht also dasselbe wie das
         # Planen und keinen gehaltenen Plan. Waehrend der eigenen Fahrt
@@ -9117,6 +9214,935 @@ class UrdfViewer(tk.Tk):
         self._seq_write(text, stufe)
 
     # ----------------------------------------------------------------------
+    # Echter Roboter (Entwurf seit 2.6)
+    # ----------------------------------------------------------------------
+
+    def _roboter_fenster(self):
+        """Betriebsart Echter Roboter -- Entwurf ohne Funktion.
+
+        Die Tasten schalten nur roboter_freigabe.Freigabe weiter; ROS bekommt
+        davon nichts mit. Sichtbar wird allein, was in welcher Stufe frei ist
+        und was ausgegraut. Links steht, womit verbunden wird und was der
+        Roboter meldet, rechts, was er tun soll.
+        """
+        if self._show_window(self.roboter_window):
+            return
+        window = tk.Toplevel(self)
+        self.roboter_window = window
+        window.title("Echter Roboter (Entwurf)")
+        window.configure(background=BG)
+        window.geometry("1040x800")
+        window.minsize(900, 640)
+        window.protocol("WM_DELETE_WINDOW", self._roboter_schliessen)
+        self.roboter_widgets = {name: [] for name in roboter_freigabe.ELEMENTE}
+        self.roboter_schritte = {}
+        self.roboter_wege = {}
+
+        rahmen = ttk.Frame(window, padding=PAD)
+        rahmen.pack(fill="both", expand=True)
+        rahmen.columnconfigure(0, weight=1, uniform="spalte")
+        rahmen.columnconfigure(1, weight=1, uniform="spalte")
+        rahmen.rowconfigure(1, weight=1)
+
+        kopf = self._card(rahmen, row=0, column=0, columnspan=2, sticky="ew")
+        kopf.columnconfigure(0, weight=1)
+        innen = ttk.Frame(kopf, style="Card.TFrame", padding=(14, 10))
+        innen.grid(row=0, column=0, sticky="ew")
+        innen.columnconfigure(0, weight=1)
+        ttk.Label(innen, textvariable=self.roboter_zustand_var,
+                  style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(innen, text="ENTWURF  --  die Tasten haben noch keine "
+                              "Funktion, sie zeigen nur die Sperren.",
+                  style="Muted.TLabel").grid(row=1, column=0, sticky="w",
+                                             pady=(2, 0))
+
+        links = ttk.Frame(rahmen)
+        links.grid(row=1, column=0, sticky="nsew", padx=(0, PAD), pady=(PAD, 0))
+        links.columnconfigure(0, weight=1)
+        rechts = ttk.Frame(rahmen)
+        rechts.grid(row=1, column=1, sticky="nsew", pady=(PAD, 0))
+        rechts.columnconfigure(0, weight=1)
+
+        self._roboter_betriebsart(self._roboter_karte(links, "BETRIEBSART", 0))
+        self._roboter_verbindung(self._roboter_karte(links, "VERBINDUNG", 1))
+        self._roboter_ist(self._roboter_karte(links, "IST-WERTE", 2, 1))
+        self._roboter_auftrag(self._roboter_karte(rechts, "AUFTRAG", 0))
+        self._roboter_sollist(self._roboter_karte(rechts, "SOLL / IST", 1))
+
+        unten = ttk.Frame(rahmen)
+        unten.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(PAD, 0))
+        ttk.Button(unten, text="Schliessen", command=self._roboter_schliessen,
+                   width=16).pack(side="right")
+        self._roboter_locks()
+
+    def _roboter_karte(self, parent, titel, zeile, gewicht=0):
+        """Karte mit Ueberschrift; liefert die Innenflaeche."""
+        karte = self._card(parent, row=zeile, column=0, sticky="nsew",
+                           pady=(PAD if zeile else 0, 0))
+        parent.rowconfigure(zeile, weight=gewicht)
+        karte.columnconfigure(0, weight=1)
+        karte.rowconfigure(0, weight=1)
+        innen = ttk.Frame(karte, style="Card.TFrame", padding=(16, 12))
+        innen.grid(row=0, column=0, sticky="nsew")
+        innen.columnconfigure(1, weight=1)
+        ttk.Label(innen, text=titel, style="Section.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        return innen
+
+    def _roboter_merken(self, element, widget, frei_zustand="normal"):
+        """Widget an ein Element aus roboter_freigabe.ELEMENTE haengen.
+        frei_zustand: was es im freien Zustand bekommt (Combobox: readonly)."""
+        widget.roboter_frei = frei_zustand
+        self.roboter_widgets[element].append(widget)
+        return widget
+
+    def _roboter_betriebsart(self, innen):
+        modi = ttk.Frame(innen, style="Card.TFrame")
+        modi.grid(row=1, column=0, columnspan=3, sticky="w")
+        for wert, text in roboter_freigabe.MODI:
+            self._roboter_merken("modus", ttk.Radiobutton(
+                modi, text=text, value=wert,
+                variable=self.roboter_modus_var,
+                command=self._roboter_modus)).pack(side="left", padx=(0, 18))
+        ttk.Label(innen, text="Im Modus Echter Roboter ist der Treiber die "
+                              "einzige Quelle fuer den Achsstand:",
+                  style="Muted.TLabel", wraplength=420).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(10, 4))
+        for zeile, (weg, text, _frei, _aus) in enumerate(
+                roboter_freigabe.SIM_WEGE, start=3):
+            ttk.Label(innen, text=text, style="Card.TLabel").grid(
+                row=zeile, column=0, sticky="w", pady=1)
+            status = tk.Label(innen, background=SURFACE,
+                              font=("TkDefaultFont", 9, "bold"))
+            status.grid(row=zeile, column=2, sticky="e", pady=1)
+            self.roboter_wege[weg] = status
+
+    def _roboter_verbindung(self, innen):
+        ttk.Label(innen, text="Aktion", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=3)
+        aktion = ttk.Combobox(innen, textvariable=self.roboter_aktion_var,
+                              values=roboter_freigabe.AKTIONEN, width=44)
+        aktion.grid(row=1, column=1, columnspan=2, sticky="ew",
+                    padx=(10, 0), pady=3)
+        self._roboter_merken("verbindung", aktion)
+        ttk.Label(innen, text="Ist-Werte", style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", pady=3)
+        ist = self._entry(innen, width=24)
+        ist.configure(textvariable=self.roboter_ist_var, justify="left")
+        ist.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(10, 0),
+                 pady=3)
+        self._roboter_merken("verbindung", ist)
+
+        knoepfe = ttk.Frame(innen, style="Card.TFrame")
+        knoepfe.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        self._roboter_merken("verbinden", ttk.Button(
+            knoepfe, text="Verbinden", width=12,
+            command=lambda: self._roboter_handlung("verbinden"))).pack(
+            side="left")
+        self._roboter_merken("trennen", ttk.Button(
+            knoepfe, text="Trennen", width=12,
+            command=lambda: self._roboter_handlung("trennen"))).pack(
+            side="left", padx=(8, 0))
+        self.roboter_verbunden_label = tk.Label(
+            knoepfe, background=SURFACE, font=("TkDefaultFont", 9, "bold"))
+        self.roboter_verbunden_label.pack(side="right")
+
+    def _roboter_ist(self, innen):
+        """Ist-Stand je Achse gegen den ersten Bahnpunkt. Im Entwurf ohne
+        Zahlen; ausgegraut, solange nicht verbunden."""
+        innen.rowconfigure(1, weight=1)
+        tabelle = self._make_table(innen, (
+            ("name", "Gelenk", 150, "w"),
+            ("ist", "Ist", 75, "e"),
+            ("start", "Bahnstart", 85, "e"),
+            ("diff", "Abweichung", 95, "e")))
+        tabelle.configure(height=7, selectmode="none")
+        tabelle.master.grid(row=1, column=0, columnspan=3, sticky="nsew")
+        tabelle.tag_configure("aus", foreground=DISABLED)
+        tabelle.tag_configure("an", foreground=TEXT)
+        for joint in self.joints:
+            if joint["type"] == "fixed" or joint["mimic"] is not None:
+                continue
+            einheit = "deg" if is_rotational(joint) else "mm"
+            tabelle.insert("", "end", values=(
+                joint["name"], f"-- {einheit}", f"-- {einheit}", "--"))
+        self.roboter_ist_table = tabelle
+        ttk.Label(innen, text="Die Schieberegler im Hauptfenster sollen hier "
+                              "nur noch mitlaufen.",
+                  style="Muted.TLabel", wraplength=420).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    def _roboter_auftrag(self, innen):
+        ttk.Label(innen, text="Bahn", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=3)
+        bahn = ttk.Combobox(innen, textvariable=self.roboter_bahn_var,
+                            values=roboter_freigabe.BAHNQUELLEN, width=26,
+                            state="readonly")
+        bahn.grid(row=1, column=1, columnspan=2, sticky="w", padx=(10, 0),
+                  pady=3)
+        self._roboter_merken("auftrag", bahn, "readonly")
+        ttk.Label(innen, text="Starttoleranz", style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", pady=3)
+        feld = ttk.Frame(innen, style="Card.TFrame")
+        feld.grid(row=2, column=1, columnspan=2, sticky="w", padx=(10, 0),
+                  pady=3)
+        toleranz = self._entry(feld, width=8)
+        toleranz.configure(textvariable=self.roboter_tol_var)
+        toleranz.pack(side="left")
+        self._roboter_merken("auftrag", toleranz)
+        ttk.Label(feld, text="rad je Achse", style="Muted.TLabel").pack(
+            side="left", padx=(6, 0))
+
+        stufen = ttk.Frame(innen, style="Card.TFrame")
+        stufen.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        stufen.columnconfigure(1, weight=1)
+        for zeile, (schritt, text) in enumerate(roboter_freigabe.SCHRITTE):
+            taste = self._flat_button(
+                stufen, f"{zeile + 1}   {text}",
+                lambda s=schritt: self._roboter_handlung(s),
+                COLOR_DRIVE, COLOR_DRIVE_HOVER, width=24, size=10)
+            taste.configure(anchor="w", padx=10, pady=4)
+            taste.grid(row=zeile, column=0, sticky="w", pady=2)
+            status = tk.Label(stufen, background=SURFACE,
+                              font=("TkDefaultFont", 9, "bold"))
+            status.grid(row=zeile, column=1, sticky="w", padx=(12, 0))
+            self._roboter_merken(schritt, taste)
+            self.roboter_schritte[schritt] = (taste, text, status)
+
+        ttk.Label(innen, textvariable=self.roboter_hinweis_var,
+                  style="Muted.TLabel", wraplength=420).grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+        stopp = self._flat_button(
+            innen, "STOPP   (Auftrag abbrechen)",
+            lambda: self._roboter_handlung("stopp"),
+            COLOR_STOP, COLOR_STOP_HOVER, width=28, height=2, size=13)
+        stopp.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        self._roboter_merken("stopp", stopp)
+        ttk.Label(innen, text="Bricht das Goal ab. Die eigentliche Sicherung "
+                              "bleibt der Not-Halt am Teach Pendant.",
+                  style="Muted.TLabel", wraplength=420).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    def _roboter_sollist(self, innen):
+        aufz = ttk.Checkbutton(innen, text="Soll/Ist aufzeichnen "
+                                           "(Feedback der Aktion)",
+                               variable=self.roboter_aufz_var,
+                               command=self._roboter_aufzeichnen)
+        aufz.grid(row=1, column=0, columnspan=3, sticky="w")
+        self._roboter_merken("aufzeichnen", aufz)
+        ttk.Label(innen, text="Ziel: TCP_Fahrten/sollist_<Zeit>.csv",
+                  style="Muted.TLabel").grid(row=2, column=0, columnspan=2,
+                                             sticky="w", pady=(6, 0))
+        export = ttk.Button(innen, text="Export...", width=12,
+                            command=self._roboter_export)
+        export.grid(row=2, column=2, sticky="e", pady=(6, 0))
+        self._roboter_merken("export", export)
+
+    def _roboter_schliessen(self):
+        window = self.roboter_window
+        self.roboter_window = None
+        self.roboter_widgets = {}
+        self.roboter_schritte = {}
+        self.roboter_wege = {}
+        self.roboter_ist_table = None
+        self.roboter_verbunden_label = None
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
+    # -- Handlungen: schalten nur den Entwurfszustand weiter -----------------
+
+    def _roboter_extern(self):
+        """Warum das Hauptfenster das Fahren verbietet, oder None."""
+        if self.stopped:
+            return "STOP im Hauptfenster gedrueckt"
+        if self._busy():
+            return f"im Hauptfenster laeuft '{self.lock_reason}'"
+        return None
+
+    def _roboter_handlung(self, name):
+        f = self.roboter
+        handlung = {"verbinden": f.verbinden, "trennen": f.trennen,
+                    "pruefen": f.pruefen, "vorschau": f.vorschau_zeigen,
+                    "bestaetigen": f.bestaetigen,
+                    "fahren": lambda: f.fahren(self._roboter_extern()),
+                    "stopp": f.stoppen}[name]
+        if handlung():
+            self._log(f"Echter Roboter (Entwurf, ohne Wirkung): {name}",
+                      "info")
+        self._roboter_locks()
+
+    def _roboter_modus(self):
+        if not self.roboter.modus_setzen(self.roboter_modus_var.get()):
+            self.roboter_modus_var.set(self.roboter.modus)
+        self._roboter_locks()
+
+    def _roboter_auftrag_geaendert(self, *_args):
+        if self.roboter.auftrag_geaendert():
+            self._roboter_locks()
+
+    def _roboter_aufzeichnen(self):
+        if not self.roboter.aufzeichnen_setzen(self.roboter_aufz_var.get()):
+            self.roboter_aufz_var.set(self.roboter.aufzeichnen)
+        self._roboter_locks()
+
+    def _roboter_export(self):
+        self._log("Echter Roboter (Entwurf): Export hat noch keine Funktion",
+                  "warn")
+
+    # -- Anzeige ---------------------------------------------------------------
+
+    def _roboter_abzeichen(self):
+        """Betriebsart im Kopf des Hauptfensters."""
+        taste = self.roboter_abzeichen
+        if taste is None or not taste.winfo_exists():
+            return
+        if self.roboter.echt:
+            text, grund, schrift, hover = ("Betriebsart: ECHTER ROBOTER",
+                                           WARN, "white", WARN)
+        else:
+            text, grund, schrift, hover = ("Betriebsart: Simulation",
+                                           BUTTON, TEXT, BUTTON_HOVER)
+        taste.configure(text=text, background=grund, foreground=schrift,
+                        activebackground=hover, activeforeground=schrift)
+
+    @staticmethod
+    def _roboter_scharf(widget, frei):
+        """Ein Widget frei oder ausgegraut. Flache Tasten (tk.Button mit
+        base_colour) bekommen dazu die graue Flaeche wie im Fahrfenster."""
+        if not widget.winfo_exists():
+            return
+        widget.configure(state=widget.roboter_frei if frei else "disabled")
+        if hasattr(widget, "base_colour"):
+            widget.configure(background=widget.base_colour if frei
+                             else DISABLED_BG)
+
+    def _roboter_locks(self):
+        """Einzige Stelle, an der das Fenster 'Echter Roboter' scharf oder
+        stumpf wird. Gerufen aus _update_locks und nach jeder Handlung."""
+        f = self.roboter
+        extern = self._roboter_extern()
+        frei = f.freigaben(extern)
+        self.roboter_zustand_var.set(f.zustand_text())
+        self.roboter_hinweis_var.set(f.hinweis(extern))
+        self._roboter_abzeichen()
+        if self.roboter_window is None or not self.roboter_window.winfo_exists():
+            return
+
+        for element, widgets in self.roboter_widgets.items():
+            for widget in widgets:
+                self._roboter_scharf(widget, frei[element])
+
+        for schritt, (taste, text, status) in self.roboter_schritte.items():
+            nummer = [k for k, _ in roboter_freigabe.SCHRITTE].index(schritt) + 1
+            erledigt = f.erledigt(schritt)
+            taste.configure(text=f"{nummer}   {text}"
+                                 + ("   ✓" if erledigt else ""))
+            if erledigt:
+                status.configure(text="laeuft" if schritt == "fahren"
+                                 else "erledigt", foreground=OK_GREEN)
+            elif frei[schritt]:
+                status.configure(text="als Naechstes", foreground=ACCENT)
+            else:
+                status.configure(text="gesperrt", foreground=DISABLED)
+
+        for weg, text_frei, text_aus in (
+                (w, a, b) for w, _t, a, b in roboter_freigabe.SIM_WEGE):
+            status = self.roboter_wege.get(weg)
+            if status is not None and status.winfo_exists():
+                an = f.sim_weg_frei(weg)
+                status.configure(text=text_frei if an else text_aus,
+                                 foreground=OK_GREEN if an else DISABLED)
+
+        label = self.roboter_verbunden_label
+        if label is not None and label.winfo_exists():
+            label.configure(
+                text="● verbunden" if f.verbunden
+                else "○ nicht verbunden",
+                foreground=OK_GREEN if f.verbunden else DISABLED)
+
+        tabelle = self.roboter_ist_table
+        if tabelle is not None and tabelle.winfo_exists():
+            tag = ("an",) if frei["ist_werte"] else ("aus",)
+            for zeile in tabelle.get_children():
+                tabelle.item(zeile, tags=tag)
+
+    # ----------------------------------------------------------------------
+    # Sensoren (seit 2.6)
+    # ----------------------------------------------------------------------
+
+    # Zeilen der IMU-Karte: Schluessel, Beschriftung, Zellen, Einheit.
+    # Vier Zellen heisst x y z und Betrag (beim Quaternion w), bei der
+    # Kalibrierung System, Gyroskop, Beschleunigung, Magnetometer.
+    SENSOR_ZEILEN = (
+        ("q", "Lage (Quaternion)", 4, ""),
+        ("abc", "Lage", 3, "deg"),
+        ("w", "Drehrate", 4, "deg/s"),
+        ("a", "Beschleunigung", 4, "m/s²"),
+        ("lin", "  ohne Schwere", 4, "m/s²"),
+        ("g", "  Schwerevektor", 4, "m/s²"),
+        ("mag", "Magnetfeld", 4, "µT"),
+        ("temp", "Temperatur", 1, "°C"),
+        ("kal", "Kalibrierung", 4, "0 bis 3"))
+
+    def _sensoren_fenster(self):
+        """IMU am Flansch und Ist-Stellung der Achsen lesen und aufzeichnen.
+
+        Sendet nichts. Gelesen wird in sensoren.SensorLeser, einem eigenen
+        Knoten mit eigenem Thread; die Anzeige holt die Werte zehnmal je
+        Sekunde ab, die Aufzeichnung bekommt jede Nachricht. Laeuft nur,
+        solange das Fenster offen ist. Zur IMU gehoeren die Zusatzthemen
+        von imu_brick_knoten.py (Magnetfeld, Temperatur, Beschleunigung ohne
+        Schwere, Schwerevektor, Knotenstatus); eine andere IMU laesst sie
+        leer.
+        """
+        if self._show_window(self.sensor_window):
+            return
+        window = tk.Toplevel(self)
+        self.sensor_window = window
+        window.title("Sensoren")
+        window.configure(background=BG)
+        # Nach dem Bildschirm: beide Spalten sollen ohne Rollen passen, das
+        # Fenster nie groesser als der Schirm.
+        hoehe = max(660, min(900, self.winfo_screenheight() - 100))
+        breite = max(1120, min(1460, self.winfo_screenwidth() - 100))
+        window.geometry(f"{breite}x{hoehe}")
+        window.minsize(1120, 660)
+        window.protocol("WM_DELETE_WINDOW", self._sensoren_schliessen)
+        self.sensor_zellen = {}
+        self.sensor_status = {}
+        self.sensor_sperrbar = []
+
+        rahmen = ttk.Frame(window, padding=PAD)
+        rahmen.pack(fill="both", expand=True)
+        rahmen.columnconfigure(0, weight=3)
+        rahmen.columnconfigure(1, weight=2)
+        rahmen.rowconfigure(1, weight=1)
+
+        kopf = self._card(rahmen, row=0, column=0, columnspan=2, sticky="ew")
+        kopf.columnconfigure(0, weight=1)
+        innen = ttk.Frame(kopf, style="Card.TFrame", padding=(14, 10))
+        innen.grid(row=0, column=0, sticky="ew")
+        innen.columnconfigure(0, weight=1)
+        ttk.Label(innen, text="Sensoren", style="Title.TLabel").grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(innen, text=f"Nur lesen. Eigener Knoten "
+                              f"{sensoren.KNOTEN}, Dienstguete BEST_EFFORT. "
+                              f"IMU-Knoten fuer das Tinkerforge IMU Brick "
+                              f"2.0: imu_brick_knoten.py.",
+                  style="Muted.TLabel").grid(row=1, column=0, sticky="w",
+                                             pady=(2, 0))
+        ttk.Checkbutton(innen, text="Anzeige anhalten",
+                        variable=self.sensor_anhalten).grid(
+            row=0, column=1, rowspan=2, sticky="e")
+
+        links = self._sensoren_spalte(rahmen, 0, (0, PAD))
+        rechts = self._sensoren_spalte(rahmen, 1, (0, 0))
+        self._sensoren_imu(self._roboter_karte(links, "IMU AM FLANSCH", 0, 1))
+        self._sensoren_aufzeichnung(self._roboter_karte(
+            rechts, "AUFZEICHNUNG", 0))
+        self._sensoren_gelenke(self._roboter_karte(
+            rechts, "IST-STELLUNG DER ACHSEN", 1, 1))
+
+        unten = ttk.Frame(rahmen)
+        unten.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(PAD, 0))
+        ttk.Button(unten, text="Schliessen", command=self._sensoren_schliessen,
+                   width=16).pack(side="right")
+
+        self._sensoren_starten()
+        self._sensoren_locks()
+        self._sensoren_takt()
+
+    @staticmethod
+    def _sensoren_spalte(rahmen, spalte, padx):
+        teil = ttk.Frame(rahmen)
+        teil.grid(row=1, column=spalte, sticky="nsew", padx=padx,
+                  pady=(PAD, 0))
+        teil.columnconfigure(0, weight=1)
+        return teil
+
+    def _sensoren_thema(self, innen, variable, quelle):
+        """Themenzeile, Status und Sender. Liefert die naechste freie Zeile."""
+        zeile = ttk.Frame(innen, style="Card.TFrame")
+        zeile.grid(row=1, column=0, columnspan=3, sticky="ew")
+        zeile.columnconfigure(1, weight=1)
+        ttk.Label(zeile, text="Thema", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w")
+        feld = self._entry(zeile, width=30)
+        feld.configure(textvariable=variable, justify="left")
+        feld.grid(row=0, column=1, sticky="w", padx=(10, 8))
+        feld.bind("<Return>", lambda _e: self._sensoren_starten())
+        knopf = ttk.Button(zeile, text="Neu abonnieren",
+                           command=self._sensoren_starten)
+        knopf.grid(row=0, column=2, sticky="e")
+        self.sensor_sperrbar += [feld, knopf]
+        status = tk.Label(innen, background=SURFACE, anchor="w",
+                          justify="left", wraplength=760,
+                          font=("TkFixedFont", 10, "bold"))
+        status.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        sender = tk.Label(innen, background=SURFACE, anchor="w",
+                          justify="left", wraplength=760,
+                          font=("TkDefaultFont", 9))
+        sender.grid(row=3, column=0, columnspan=3, sticky="ew")
+        self.sensor_status[quelle] = (status, sender)
+        return 4
+
+    def _sensoren_imu(self, innen):
+        zeile = self._sensoren_thema(innen, self.sensor_imu_var, "imu")
+        self.sensor_knoten_label = tk.Label(
+            innen, background=SURFACE, anchor="w", justify="left",
+            wraplength=760, font=("TkDefaultFont", 9))
+        self.sensor_knoten_label.grid(row=zeile, column=0, columnspan=3,
+                                      sticky="ew", pady=(2, 0))
+        werte = ttk.Frame(innen, style="Card.TFrame")
+        werte.grid(row=zeile + 1, column=0, columnspan=3, sticky="w",
+                   pady=(12, 0))
+        for spalte, kopf in enumerate(("", "x", "y", "z", "w / Betrag", "")):
+            ttk.Label(werte, text=kopf, style="Section.TLabel", anchor="e",
+                      width=0 if spalte in (0, 5) else 11).grid(
+                row=0, column=spalte, sticky="e", padx=(0, 6))
+        for nummer, (schluessel, text, anzahl, einheit) in enumerate(
+                self.SENSOR_ZEILEN, start=1):
+            label = ttk.Label(werte, text=text, style="Card.TLabel")
+            label.grid(row=nummer, column=0, sticky="w", padx=(0, 16),
+                       pady=3)
+            if schluessel == "abc":
+                self.sensor_abc_label = label
+            for i in range(anzahl):
+                zelle = tk.Label(werte, text="--", background=SURFACE,
+                                 foreground=FAINT, anchor="e", width=11,
+                                 font=("TkFixedFont", 10))
+                zelle.grid(row=nummer, column=i + 1, sticky="e",
+                           padx=(0, 6))
+                self.sensor_zellen[f"{schluessel}{i}"] = zelle
+            ttk.Label(werte, text=einheit, style="Muted.TLabel").grid(
+                row=nummer, column=5, sticky="w")
+        ttk.Label(innen, textvariable=self.sensor_hinweis_var,
+                  style="Muted.TLabel", wraplength=760).grid(
+            row=zeile + 2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+    def _sensoren_aufzeichnung(self, innen):
+        innen.columnconfigure(1, weight=1)
+        self.sensor_aufz_button = self._flat_button(
+            innen, "Aufzeichnen", self._sensoren_aufz_umschalten,
+            COLOR_GO, COLOR_GO_HOVER, width=13)
+        self.sensor_aufz_button.grid(row=1, column=0, sticky="w")
+        ttk.Label(innen, textvariable=self.sensor_aufz_var,
+                  style="Mono.TLabel", wraplength=380).grid(
+            row=1, column=1, columnspan=2, sticky="w", padx=(12, 0))
+        ttk.Label(innen, text="Ordner", style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(10, 0))
+        ordner = self._entry(innen, width=30)
+        ordner.configure(textvariable=self.sensor_ordner_var, justify="left")
+        ordner.grid(row=2, column=1, sticky="ew", padx=(10, 8), pady=(10, 0))
+        waehlen = ttk.Button(innen, text="Ordner...",
+                             command=self._sensoren_ordner_waehlen)
+        waehlen.grid(row=2, column=2, sticky="e", pady=(10, 0))
+        self.sensor_sperrbar += [ordner, waehlen]
+        ttk.Label(innen, text="Jede Nachricht eine Zeile, volle Rate. IMU "
+                              "mit den Zusatzwerten desselben Zeitstempels in "
+                              "sensoren_<Zeit>_imu.csv, Achsen in "
+                              "sensoren_<Zeit>_achsen.csv. 'Anzeige "
+                              "anhalten' haelt nur die Anzeige an.",
+                  style="Muted.TLabel", wraplength=520).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+    def _sensoren_gelenke(self, innen):
+        zeile = self._sensoren_thema(innen, self.sensor_gelenk_var, "gelenke")
+        innen.rowconfigure(zeile, weight=1)
+        tabelle = self._make_table(innen, (
+            ("name", "Gelenk", 150, "w"),
+            ("ist", "Ist", 95, "e"),
+            ("vel", "Geschw.", 105, "e"),
+            ("eff", "Effort", 70, "e"),
+            ("soll", "Soll (GUI)", 95, "e"),
+            ("diff", "Abweichung", 95, "e")))
+        tabelle.configure(height=7, selectmode="none")
+        tabelle.master.grid(row=zeile, column=0, columnspan=3, sticky="nsew",
+                            pady=(10, 0))
+        tabelle.tag_configure("fremd", foreground=MUTED)
+        tabelle.tag_configure("weit", foreground=WARN)
+        for joint in self._sensoren_modellgelenke():
+            tabelle.insert("", "end", iid=joint["name"],
+                           values=(joint["name"], "--", "--", "--", "--",
+                                   "--"))
+        self.sensor_table = tabelle
+        ttk.Label(innen, text="Ist, Soll und Abweichung in deg (Drehachse) "
+                              "bzw. mm (Schubachse), Geschwindigkeit je "
+                              "Sekunde. Effort so, wie der Sender ihn "
+                              "liefert (UR-Treiber: Motorstrom in A). Soll "
+                              "ist der Stand der Schieberegler.",
+                  style="Muted.TLabel", wraplength=520).grid(
+            row=zeile + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    def _sensoren_modellgelenke(self):
+        return [j for j in self.joints
+                if j["type"] != "fixed" and j["mimic"] is None]
+
+    # -- Lesen ------------------------------------------------------------------
+
+    def _sensoren_starten(self):
+        """Leser (neu) starten, mit den Themen aus den Feldern."""
+        if self.sensor_aufzeichnung is not None:
+            self._log("Sensoren: waehrend der Aufzeichnung wird nicht neu "
+                      "abonniert", "warn")
+            return
+        if not self.ros.running:
+            self.sensor_fehler = ("ROS 2 laeuft nicht -- "
+                                  + (self.ros.error or "kein Knoten"))
+            self._sensoren_locks()
+            return
+        imu = self.sensor_imu_var.get().strip() or sensoren.IMU_THEMA
+        gelenke = self.sensor_gelenk_var.get().strip() or sensoren.GELENK_THEMA
+        self.sensor_fehler = self.sensoren.start(imu, gelenke)
+        while self.sensoren.fehler:
+            self._log(f"Sensoren: {self.sensoren.fehler.popleft()}", "error")
+        if self.sensor_fehler:
+            self._log(f"Sensoren: {self.sensor_fehler}", "error")
+        else:
+            self._log(f"Sensoren: lese {imu} (samt "
+                      f"{sensoren.namensraum(imu)}/...) und {gelenke}",
+                      "info")
+        self._sensoren_locks()
+
+    def _sensoren_schliessen(self):
+        # Eine laufende Aufzeichnung wird gespeichert, nicht verworfen.
+        self._sensoren_aufz_beenden()
+        if self.sensor_job is not None:
+            self.after_cancel(self.sensor_job)
+            self.sensor_job = None
+        self.sensoren.stop()
+        window = self.sensor_window
+        self.sensor_window = None
+        self.sensor_table = None
+        self.sensor_abc_label = None
+        self.sensor_knoten_label = None
+        self.sensor_aufz_button = None
+        self.sensor_zellen = {}
+        self.sensor_status = {}
+        self.sensor_sperrbar = []
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
+    # -- Aufzeichnen --------------------------------------------------------------
+
+    def _sensoren_aufz_umschalten(self):
+        if self.sensor_aufzeichnung is None:
+            self._sensoren_aufz_starten()
+        else:
+            self._sensoren_aufz_beenden()
+
+    def _sensoren_aufz_starten(self):
+        if not self.sensoren.running:
+            self._log("Sensoren: der Leser laeuft nicht, nichts aufzuzeichnen",
+                      "error")
+            return
+        einheiten = {}
+        for joint in self._sensoren_modellgelenke():
+            einheiten[joint["name"]] = (
+                ("deg", math.degrees(1.0)) if is_rotational(joint)
+                else ("mm", 1000.0))
+        quellen = self.sensoren.quellen()
+        themen = self.sensoren.themen
+
+        def sender(schluessel):
+            namen = (quellen.get(schluessel) or {}).get("sender") or []
+            return ", ".join(namen) or "unbekannt"
+
+        kopf = {"imu": {"thema": themen["imu"], "sender": sender("imu"),
+                        "zusatz": ",".join(themen[s] for s, _e, _t
+                                           in sensoren.ZUSATZ)},
+                "achsen": {"thema": themen["gelenke"],
+                           "sender": sender("gelenke"),
+                           "roboter": self.robot_name or ""}}
+        ordner = self.sensor_ordner_var.get().strip() \
+            or sensoren.AUFZEICHNUNG_ORDNER
+        aufzeichnung = sensoren.Aufzeichnung(ordner, kopf, einheiten)
+        self.sensor_aufzeichnung = aufzeichnung
+        self.sensoren.aufzeichnung_starten(aufzeichnung)
+        self._log(f"Sensoren: Aufzeichnung laeuft, Ordner {ordner}", "info")
+        self._sensoren_locks()
+
+    def _sensoren_aufz_beenden(self):
+        """Aufzeichnung abhaengen, Dateien schliessen, Ergebnis melden."""
+        aufzeichnung = self.sensor_aufzeichnung
+        if aufzeichnung is None:
+            return
+        self.sensor_aufzeichnung = None
+        self.sensoren.aufzeichnung_loesen()
+        ergebnis = aufzeichnung.beenden()
+        dauer = aufzeichnung.dauer_s()
+        zeilen = []
+        for art, text in (("imu", "IMU"), ("achsen", "Achsen")):
+            pfad, anzahl = ergebnis[art]
+            if anzahl:
+                self._log(f"Sensoren: {anzahl} {text}-Zeilen -> {pfad}", "ok")
+                zeilen.append(f"{text} {anzahl}")
+            else:
+                self._log(f"Sensoren: keine {text}-Nachricht aufgezeichnet",
+                          "warn")
+        if ergebnis["fehler"]:
+            self._log(f"Sensoren: Aufzeichnung fehlerhaft: "
+                      f"{ergebnis['fehler']}", "error")
+        self.sensor_aufz_var.set(
+            f"gespeichert nach {dauer:.1f} s: " + (", ".join(zeilen) or
+                                                   "keine Zeilen"))
+        self._sensoren_locks()
+
+    def _sensoren_ordner_waehlen(self):
+        ordner = filedialog.askdirectory(
+            parent=self.sensor_window, title="Ordner fuer Aufzeichnungen",
+            initialdir=(self.sensor_ordner_var.get().strip()
+                        or sensoren.AUFZEICHNUNG_ORDNER),
+            mustexist=False)
+        if ordner:
+            self.sensor_ordner_var.set(ordner)
+
+    def _sensoren_locks(self):
+        """Einzige Stelle, an der das Sensorfenster scharf oder stumpf wird:
+        waehrend der Aufzeichnung keine anderen Themen und kein anderer
+        Ordner -- die Dateien gehoeren zu dem, was beim Start galt."""
+        aufz = self.sensor_aufzeichnung is not None
+        for widget in self.sensor_sperrbar:
+            if widget.winfo_exists():
+                widget.configure(state="disabled" if aufz else "normal")
+        knopf = self.sensor_aufz_button
+        if knopf is None or not knopf.winfo_exists():
+            return
+        if aufz:
+            knopf.base_colour, knopf.hover_colour = COLOR_STOP, \
+                COLOR_STOP_HOVER
+            knopf.configure(text="Beenden", state="normal",
+                            background=COLOR_STOP,
+                            activebackground=COLOR_STOP_HOVER)
+        else:
+            frei = self.sensoren.running
+            knopf.base_colour, knopf.hover_colour = COLOR_GO, COLOR_GO_HOVER
+            knopf.configure(text="Aufzeichnen",
+                            state="normal" if frei else "disabled",
+                            background=COLOR_GO if frei else DISABLED_BG,
+                            activebackground=COLOR_GO_HOVER)
+
+    # -- Anzeige --------------------------------------------------------------
+
+    def _sensoren_takt(self):
+        """Zehnmal je Sekunde: Werte aus dem Leser holen und zeigen."""
+        self.sensor_job = None
+        if self.sensor_window is None or not self.sensor_window.winfo_exists():
+            return
+        while self.sensoren.fehler:
+            self._log(f"Sensoren: {self.sensoren.fehler.popleft()}", "error")
+        aufzeichnung = self.sensor_aufzeichnung
+        if aufzeichnung is not None:
+            if aufzeichnung.fehler:
+                self._sensoren_aufz_beenden()      # meldet den Fehler
+            else:
+                self.sensor_aufz_var.set(
+                    f"● {aufzeichnung.dauer_s():.1f} s   IMU "
+                    f"{aufzeichnung.zeilen_imu}   Achsen "
+                    f"{aufzeichnung.zeilen_achsen} Zeilen")
+        if not self.sensor_anhalten.get():
+            quellen = self.sensoren.quellen()
+            imu = self.sensoren.imu.lesen()
+            gelenke = self.sensoren.gelenke.lesen()
+            self._sensoren_status("imu", imu, quellen.get("imu"),
+                                  sensoren.IMU_TYP)
+            self._sensoren_status("gelenke", gelenke, quellen.get("gelenke"),
+                                  sensoren.GELENK_TYP)
+            self._sensoren_imu_zeigen(imu)
+            self._sensoren_zusatz_zeigen()
+            self._sensoren_gelenke_zeigen(gelenke)
+        self.sensor_job = self.after(100, self._sensoren_takt)
+
+    def _sensoren_status(self, quelle, messung, sender, typ):
+        status, sender_label = self.sensor_status.get(quelle, (None, None))
+        if status is None or not status.winfo_exists():
+            return
+        thema = self.sensoren.themen[quelle]
+        if self.sensor_fehler:
+            status.configure(text=f"○ liest nicht: {self.sensor_fehler}",
+                             foreground=COLOR_STOP)
+            sender_label.configure(text="", foreground=MUTED)
+            return
+        if messung is None:
+            status.configure(text=f"○ noch keine Nachricht auf {thema}",
+                             foreground=MUTED)
+        else:
+            rate = messung["rate_hz"]
+            teile = [f"{rate:.1f} Hz" if rate is not None else "-- Hz"]
+            frame = messung["werte"].get("frame")
+            if frame:
+                teile.append(f"frame {frame}")
+            alter = messung["alter_s"]
+            teile.append(f"Alter {alter * 1000:.0f} ms")
+            teile.append(f"{messung['anzahl']} Nachrichten")
+            veraltet = alter > sensoren.VERALTET_S
+            status.configure(
+                text=("● " if not veraltet else "○ veraltet  ")
+                     + "  ·  ".join(teile),
+                foreground=WARN if veraltet else OK_GREEN)
+        text, stufe = sensoren.quellen_text(sender, typ)
+        sender_label.configure(text=text, foreground={
+            "ok": MUTED, "warn": WARN, "error": COLOR_STOP}[stufe])
+
+    def _sensor_zelle(self, schluessel, text, farbe=TEXT):
+        zelle = self.sensor_zellen.get(schluessel)
+        if zelle is not None and zelle.winfo_exists():
+            zelle.configure(text=text, foreground=farbe)
+
+    def _sensor_vektor(self, schluessel, vektor, stellen, farbe, faktor=1.0):
+        """Drei Zellen x y z und der Betrag; vektor None: Striche."""
+        if vektor is None:
+            for i in range(4):
+                self._sensor_zelle(f"{schluessel}{i}", "--", FAINT)
+            return
+        werte = [c * faktor for c in vektor]
+        for i, wert in enumerate(werte):
+            self._sensor_zelle(f"{schluessel}{i}", f"{wert:+.{stellen}f}",
+                               farbe)
+        self._sensor_zelle(f"{schluessel}3",
+                           f"{sensoren.betrag(werte):.{stellen}f}", farbe)
+
+    @staticmethod
+    def _sensor_farbe(messung):
+        """TEXT, solange die Werte frisch sind; danach grau -- stehen
+        gebliebene Zahlen sehen sonst aus wie gemessene."""
+        return TEXT if messung["alter_s"] <= 4 * sensoren.VERALTET_S \
+            else FAINT
+
+    def _sensoren_imu_zeigen(self, messung):
+        if not self.sensor_zellen:
+            return
+        if self.sensor_abc_label is not None:
+            self.sensor_abc_label.configure(
+                text=f"Lage ({ANZEIGE.name}, A B C)")
+        if messung is None:
+            for schluessel in ("q", "abc", "w", "a"):
+                self._sensor_vektor(schluessel, None, 0, FAINT)
+            self.sensor_hinweis_var.set("")
+            return
+        imu = messung["werte"]
+        farbe = self._sensor_farbe(messung)
+        hinweise = []
+        if imu["hat_q"]:
+            for i, wert in enumerate(imu["q"]):
+                self._sensor_zelle(f"q{i}", f"{wert:+.4f}", farbe)
+            _xyz, abc = ANZEIGE.zerlege(sensoren.quaternion_matrix(imu["q"]))
+            for i, wert in enumerate(abc):
+                self._sensor_zelle(f"abc{i}", f"{math.degrees(wert):+.2f}",
+                                   farbe)
+        else:
+            self._sensor_vektor("q", None, 0, FAINT)
+            self._sensor_vektor("abc", None, 0, FAINT)
+            hinweise.append("Der Sensor liefert keine Lage "
+                            "(orientation_covariance[0] = -1).")
+        self._sensor_vektor("w", [math.degrees(c) for c in imu["w"]]
+                            if imu["hat_w"] else None, 2, farbe)
+        self._sensor_vektor("a", imu["a"] if imu["hat_a"] else None, 3, farbe)
+        if not imu["hat_w"]:
+            hinweise.append("Drehrate als nicht geliefert gekennzeichnet.")
+        if not imu["hat_a"]:
+            hinweise.append("Beschleunigung als nicht geliefert "
+                            "gekennzeichnet.")
+        self.sensor_hinweis_var.set(
+            " ".join(hinweise) or "In Ruhe ist der Betrag der Beschleunigung "
+                                  "die Erdschwere, rund 9,81 m/s²; ohne "
+                                  "Schwere dann nahe null.")
+
+    def _sensoren_zusatz_zeigen(self):
+        """Zusatzthemen des IMU-Knotens: lin, g, mag, temp, kal, Status."""
+        if not self.sensor_zellen:
+            return
+        zusatz = {s: self.sensoren.zusatz[s].lesen()
+                  for s, _e, _t in sensoren.ZUSATZ}
+        for schluessel, zeile, stellen, faktor in (
+                ("linear", "lin", 3, 1.0), ("schwere", "g", 3, 1.0),
+                ("mag", "mag", 2, 1e6)):
+            messung = zusatz[schluessel]
+            self._sensor_vektor(
+                zeile, messung["werte"]["v"] if messung else None, stellen,
+                self._sensor_farbe(messung) if messung else FAINT, faktor)
+        temp = zusatz["temperatur"]
+        if temp is None:
+            self._sensor_zelle("temp0", "--", FAINT)
+        else:
+            self._sensor_zelle("temp0", f"{temp['werte']['c']:.1f}",
+                               self._sensor_farbe(temp))
+
+        status = zusatz["status"]
+        label = self.sensor_knoten_label
+        kalib = sensoren.kalibrierung_aus(status["werte"] if status else None)
+        # Der Status kommt einmal je Sekunde; nach drei Sekunden ohne ihn
+        # ist auch der Kalibrierstand nur noch der von damals.
+        frisch = status is not None and status["alter_s"] <= 3.0
+        for i, (name, kurz) in enumerate(sensoren.KALIBRIERUNG):
+            wert = kalib[name]
+            if wert is None:
+                self._sensor_zelle(f"kal{i}", "--", FAINT)
+            else:
+                self._sensor_zelle(f"kal{i}", f"{kurz} {wert}",
+                                   FAINT if not frisch
+                                   else OK_GREEN if wert == 3 else WARN)
+        if label is None or not label.winfo_exists():
+            return
+        if status is None:
+            label.configure(
+                text=f"Knotenstatus: keiner auf "
+                     f"{self.sensoren.themen.get('status', '')} -- andere "
+                     f"IMU, oder der Knoten sendet keinen",
+                foreground=MUTED)
+            return
+        werte = status["werte"]
+        stufe = werte["stufe"]
+        if status["alter_s"] > 3.0:
+            text, farbe = "VERALTET", MUTED
+        else:
+            text = sensoren.STUFEN.get(stufe, str(stufe))
+            farbe = {0: OK_GREEN, 1: WARN}.get(stufe, COLOR_STOP)
+        zeile = f"Knoten: {text}  ·  {werte['meldung']}"
+        hinweis = werte["werte"].get("hinweis")
+        if hinweis:
+            zeile += f"\nHinweis: {hinweis}"
+        label.configure(text=zeile, foreground=farbe)
+
+    def _sensoren_gelenke_zeigen(self, messung):
+        tabelle = self.sensor_table
+        if tabelle is None or not tabelle.winfo_exists():
+            return
+        modell = {j["name"]: j for j in self._sensoren_modellgelenke()}
+        ist = messung["werte"]["gelenke"] if messung else {}
+        for name, (pos, vel, eff) in ist.items():
+            if not tabelle.exists(name):
+                tabelle.insert("", "end", iid=name, tags=("fremd",),
+                               values=(f"{name}  (nicht im Modell)",
+                                       "--", "--", "--", "--", "--"))
+        for name in tabelle.get_children():
+            joint = modell.get(name)
+            pos, vel, eff = ist.get(name, (None, None, None))
+            if joint is None:
+                faktor, einheit = 1.0, ""
+            elif is_rotational(joint):
+                faktor, einheit = math.degrees(1.0), "deg"
+            else:
+                faktor, einheit = 1000.0, "mm"
+
+            def zahl(wert, stellen=2, suffix=einheit):
+                if wert is None:
+                    return "--"
+                return f"{wert * faktor:+.{stellen}f} {suffix}".rstrip()
+
+            soll = self.positions.get(name) if joint is not None else None
+            diff = None if (pos is None or soll is None) else pos - soll
+            tags = ("fremd",) if joint is None else ()
+            if diff is not None and abs(diff * faktor) > 1.0:
+                tags = ("weit",)
+            tabelle.item(name, tags=tags, values=(
+                tabelle.item(name, "values")[0],
+                zahl(pos), zahl(vel, suffix=f"{einheit}/s" if einheit else ""),
+                "--" if eff is None else f"{eff:+.3f}",
+                zahl(soll), zahl(diff)))
+
+    # ----------------------------------------------------------------------
     # Kinematik
     # ----------------------------------------------------------------------
 
@@ -11598,6 +12624,8 @@ class UrdfViewer(tk.Tk):
         # und dann wird er beim naechsten Start eingesammelt.
         self._close_drive()
         self._close_sequence()
+        # Der Sensorleser haengt am Kontext der RosBridge: vor ihr beenden.
+        self._sensoren_schliessen()
         self.totg.aufraeumen()
         self.intrinsic.aufraeumen()
         self.copp.aufraeumen()

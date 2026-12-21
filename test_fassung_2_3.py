@@ -320,8 +320,8 @@ class Oberflaeche(unittest.TestCase):
             self.fail("MODUL_STAENDE nicht gefunden")
         # Seit 2.4 elf: ros_fassung ist dazugekommen. Seit 2.5 zwoelf:
         # bahn_uebergabe. Seit 2.6 vierzehn: roboter_freigabe und
-        # sensoren.
-        self.assertEqual(len(staende), 14)
+        # sensoren. Dann fuenfzehn: roboter_verbindung.
+        self.assertEqual(len(staende), 15)
         for name, soll in staende.items():
             modul = importlib.import_module(name)
             self.assertEqual(modul.STAND, soll, name)

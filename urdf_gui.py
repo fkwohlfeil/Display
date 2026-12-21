@@ -1,17 +1,33 @@
 #!/usr/bin/env python3
 """URDF anzeigen, Achsen vorgeben, Vorwaertskinematik rechnen, TF senden.
 
-2.6 zeigt im Entwurf, wie die Oberflaeche einen echten Roboter fuehren soll.
+2.6 fuehrt einen echten Roboter ueber ROS 2 (ros2_control, ur_robot_driver).
 
     Fenster 'Echter Roboter', geoeffnet ueber das Abzeichen 'Betriebsart'
-    im Kopf. Betriebsart Simulation / Echter Roboter, Verbindung (Aktion
-    des Controllers, Ist-Thema), Ist-Werte je Achse, Auftrag in vier
-    Stufen (Startzustand pruefen, Vorschau in RViz, Bestaetigen, Fahren),
-    STOPP und Soll-Ist-Aufzeichnung. Die Tasten haben noch keine Funktion:
-    sie schalten nur roboter_freigabe.Freigabe weiter, und was daraus frei
-    oder ausgegraut folgt, steht allein dort. STOP im Hauptfenster und
-    eine dort laufende Fahrt sperren das Fahren. Das Hauptfenster selbst
-    bleibt unberuehrt -- TF und Schieberegler laufen wie bisher.
+    im Kopf. Betriebsart Simulation / Echter Roboter; Verbindung mit
+    Roboter-IP, eigener IP (reverse_ip), Robotertyp, Aktion des
+    Controllers, Ist-Thema und controller_manager; Controllerliste mit
+    Umschalten; Ist-Werte je Achse; Auftrag in vier Stufen (Startzustand
+    pruefen, Vorschau in RViz, Bestaetigen, Fahren), STOPP und
+    Soll-Ist-Aufzeichnung mit CSV-Export.
+
+    Verbinden: die Adressen werden geprueft, der Roboter angeklopft, auf
+    Wunsch startet die GUI den Treiber selbst (ros2 launch ur_robot_driver
+    ur_control.launch.py robot_ip:=... reverse_ip:=...) und wartet, bis
+    Aktion, /joint_states und Controller da sind -- sonst nimmt sie einen
+    Treiber, der schon laeuft. Gefahren wird nur, was gegen frische
+    Ist-Werte den Start trifft (Starttoleranz je Achse, hoechstens 0,1 rad),
+    innerhalb der Grenzen der URDF liegt und in RViz gezeigt und bestaetigt
+    wurde. Eingefroren wird die Bahn beim Pruefen: was gezeigt und
+    bestaetigt wurde, ist, was faehrt. STOPP bricht das Ziel ab; STOP im
+    Hauptfenster tut es ebenso. Die Sperrlogik steht in roboter_freigabe,
+    die Verbindung in roboter_verbindung (ohne Tk), die Anzeige hier.
+
+    Im Modus Echter Roboter haelt die GUI ihre TF-Ausgabe und ihr
+    /joint_states an und sperrt die Sollwertfelder: zwei Sender auf
+    /joint_states verfaelschten den Ist-Stand. Der Weg 'Aktion' im Fenster
+    'An ROS 2' ist dann zu: gefahren wird nur ueber die vier Stufen.
+    Zum Ausprobieren ohne Roboter: roboter_gegenstelle.py.
 
     Fenster 'Sensoren' (Taste im Kopf). Liest, sendet nichts: sensor_msgs/
     Imu der IMU am Flansch (Lage als Quaternion und in der
@@ -172,6 +188,9 @@ Oberflaeche ist, liegt jetzt in eigenen Modulen neben dieser Datei:
     totg_prozess    TotgProzess
     bahn_uebergabe  Bahnen an ROS 2 weitergeben (seit 2.5)
     ros_bruecke     RosBridge
+    roboter_freigabe    Sperrlogik des Fensters 'Echter Roboter' (seit 2.6)
+    roboter_verbindung  Adressen, Treiber, ros2_control, Fahrt (seit 2.6)
+    sensoren        IMU und Achsen lesen und aufzeichnen (seit 2.6)
 
     Verschoben wird zeilengleich. Kein Ausdruck ist umgeschrieben, keine
     Reihenfolge veraendert; die Importe jedes Moduls sind aus der
@@ -1358,6 +1377,7 @@ import totg_prozess
 import bahn_uebergabe
 import ros_bruecke
 import roboter_freigabe
+import roboter_verbindung
 import sensoren
 
 MODUL_STAENDE = {
@@ -1373,7 +1393,8 @@ MODUL_STAENDE = {
     totg_prozess: 2,
     bahn_uebergabe: 1,
     ros_bruecke: 3,
-    roboter_freigabe: 1,
+    roboter_freigabe: 2,
+    roboter_verbindung: 1,
     sensoren: 1,
 }
 
@@ -1849,8 +1870,9 @@ class UrdfViewer(tk.Tk):
         self.uebergabe_aktion_var = tk.StringVar(
             value=bahn_uebergabe.AKTION_STANDARD)
         self.uebergabe_anzeige_an = tk.BooleanVar(value=True)
-        # Seit 2.6: Fenster 'Echter Roboter', Entwurf ohne Funktion. Der
-        # Zustand liegt in roboter_freigabe, hier nur die Anzeige.
+        # Seit 2.6: Fenster 'Echter Roboter'. Der Zustand der Stufen liegt in
+        # roboter_freigabe, die Verbindung in roboter_verbindung, hier nur
+        # die Anzeige und das Zusammenschalten.
         self.roboter = roboter_freigabe.Freigabe()
         self.roboter_window = None
         self.roboter_abzeichen = None                  # Taste im Kopf
@@ -1858,6 +1880,9 @@ class UrdfViewer(tk.Tk):
         self.roboter_schritte = {}                     # Stufe -> (Taste, Text)
         self.roboter_wege = {}                         # Sim-Weg -> Statustext
         self.roboter_ist_table = None
+        self.roboter_controller_table = None
+        self.roboter_controller_zeilen = None          # zuletzt gezeigter Stand
+        self.roboter_quelle_label = None
         self.roboter_verbunden_label = None
         self.roboter_modus_var = tk.StringVar(value=self.roboter.modus)
         self.roboter_zustand_var = tk.StringVar(value="")
@@ -1870,10 +1895,36 @@ class UrdfViewer(tk.Tk):
         self.roboter_tol_var = tk.StringVar(
             value=f"{roboter_freigabe.START_TOL_RAD:g}")
         self.roboter_aufz_var = tk.BooleanVar(value=self.roboter.aufzeichnen)
+        # Verbindung. Die Adressen kommen aus den Umgebungsvariablen, wenn
+        # dort welche stehen; sonst bleiben die Felder leer -- eine Adresse
+        # als Vorgabe waere die eines fremden Geraets.
+        self.roboter_ip_var = tk.StringVar(
+            value=os.environ.get("URDF_GUI_ROBOTER_IP", ""))
+        self.roboter_eigene_var = tk.StringVar(
+            value=os.environ.get("URDF_GUI_EIGENE_IP", ""))
+        self.roboter_typ_var = tk.StringVar(
+            value=roboter_verbindung.UR_TYP_STANDARD)
+        self.roboter_treiber_var = tk.BooleanVar(value=True)
+        self.roboter_cm_var = tk.StringVar(
+            value=roboter_verbindung.CONTROLLER_MANAGER)
+        self.roboter_csv_var = tk.StringVar(value="")
+        self.roboter_info_var = tk.StringVar(value="")     # Aufbau, Verlauf
+        self.roboter_fahrt_var = tk.StringVar(value="")    # Fortschritt
+        self.roboter_leitung = roboter_verbindung.RoboterLeitung()
+        self.roboter_treiber = roboter_verbindung.TreiberProzess()
+        self.roboter_aufbau = None                     # laufender Aufbau
+        self.roboter_bahn = None                       # eingefrorener Auftrag
+        self.roboter_start = {}                        # Gelenk -> Bahnstart
+        self.roboter_vorschau_nr = 0                   # gilt nur die letzte
+        self.roboter_job = None                        # after-Kennung des Takts
+        self.roboter_tf_vorher = None                  # send_tf vor dem Modus
+        self.roboter_still_seit = None                 # Ist-Werte bleiben aus
+        self.tf_check = None                           # 'TF senden' im Kopf
         # Andere Bahn oder Toleranz: Pruefung und Vorschau gelten nicht mehr.
         # Einmal hier und nicht beim Fensterbau, sonst haengt jedes erneute
         # Oeffnen einen weiteren Beobachter an.
-        for variable in (self.roboter_bahn_var, self.roboter_tol_var):
+        for variable in (self.roboter_bahn_var, self.roboter_tol_var,
+                         self.roboter_csv_var):
             variable.trace_add("write", self._roboter_auftrag_geaendert)
         # Seit 2.6: Fenster 'Sensoren'. Der Leser laeuft nur, solange das
         # Fenster offen ist.
@@ -2255,8 +2306,10 @@ class UrdfViewer(tk.Tk):
         self.save_button.pack(fill="x", pady=(6, 0))
         ttk.Button(tools, text="Speichern unter...", command=self._save_as,
                    width=14).pack(fill="x", pady=(6, 0))
-        ttk.Checkbutton(tools, text="TF senden", variable=self.send_tf,
-                        command=self._toggle_tf).pack(anchor="w", pady=(10, 0))
+        self.tf_check = ttk.Checkbutton(
+            tools, text="TF senden", variable=self.send_tf,
+            command=self._toggle_tf)
+        self.tf_check.pack(anchor="w", pady=(10, 0))
 
     def _build_body(self):
         """Gelenke links, Frames in der Mitte, Sollwerte rechts."""
@@ -2714,6 +2767,9 @@ class UrdfViewer(tk.Tk):
             # der Sprung auf null waere genau die Grenzverletzung, um die es
             # in dieser Version geht.
             self._brake("STOP")
+            # Am echten Roboter heisst STOP: das Ziel abbrechen.
+            if self.roboter.faehrt:
+                self._roboter_stopp("STOP im Hauptfenster")
         else:
             colour, hover, text = COLOR_STOP, COLOR_STOP_HOVER, "STOP"
             self._log("STOP aufgehoben", "ok")
@@ -3699,7 +3755,10 @@ class UrdfViewer(tk.Tk):
         # Waehrend einer Fahrt sind die Sollwertfelder gesperrt. Sie stellen
         # die Achse unmittelbar; wer waehrend des Abtastens hineinschreibt,
         # kaempft gegen den Interpolationstakt und gewinnt fuer einen Takt.
-        setpoints = "disabled" if (self.stopped or busy) else "normal"
+        # Ebenso im Modus Echter Roboter: dort stellt der Treiber die Achsen,
+        # und die GUI sendet weder TF noch /joint_states.
+        setpoints = ("disabled" if (self.stopped or busy or self.roboter.echt)
+                     else "normal")
         model = "disabled" if busy else "normal"
 
         for entry in self.entries.values():
@@ -8973,9 +9032,12 @@ class UrdfViewer(tk.Tk):
         taste = self.seq_drive_button
         if taste is None or not taste.winfo_exists():
             return
+        # Im Modus Echter Roboter gesperrt: 'Folge fahren' spielt die Folge
+        # ueber /joint_states ab, und dort ist der Treiber der einzige Sender.
         fahrbar = (self.seq_hold is not None
                    and not self._busy()
-                   and not self.stopped)
+                   and not self.stopped
+                   and not self.roboter.echt)
         taste.configure(state="normal" if fahrbar else "disabled")
 
     # -- Ausgabe -----------------------------------------------------------
@@ -9164,6 +9226,13 @@ class UrdfViewer(tk.Tk):
                                     ("aktion", self.uebergabe_aktion_an),
                                     ("anzeige", self.uebergabe_anzeige_an))
                 if an.get()]
+        if self.roboter.echt and "aktion" in wege:
+            # Im Modus Echter Roboter geht eine Bahn nur ueber die vier Stufen
+            # des Fensters 'Echter Roboter' an einen Controller.
+            wege.remove("aktion")
+            self._log("An ROS 2: der Weg 'Aktion' ist in der Betriebsart "
+                      "Echter Roboter zu -- gefahren wird nur ueber die "
+                      "vier Stufen im Fenster 'Echter Roboter'", "warn")
         if not wege:
             self._log("An ROS 2: kein Weg gewaehlt", "warn")
             return
@@ -9214,29 +9283,37 @@ class UrdfViewer(tk.Tk):
         self._seq_write(text, stufe)
 
     # ----------------------------------------------------------------------
-    # Echter Roboter (Entwurf seit 2.6)
+    # Echter Roboter (seit 2.6)
     # ----------------------------------------------------------------------
 
-    def _roboter_fenster(self):
-        """Betriebsart Echter Roboter -- Entwurf ohne Funktion.
+    # Grund der Sperre im Hauptfenster, solange der Roboter faehrt.
+    ROBOTER_SPERRE = "Fahrt am echten Roboter"
 
-        Die Tasten schalten nur roboter_freigabe.Freigabe weiter; ROS bekommt
-        davon nichts mit. Sichtbar wird allein, was in welcher Stufe frei ist
-        und was ausgegraut. Links steht, womit verbunden wird und was der
-        Roboter meldet, rechts, was er tun soll.
+    def _roboter_fenster(self):
+        """Betriebsart Echter Roboter: Verbindung, Controller, Auftrag.
+
+        Links steht, womit verbunden wird und was der Roboter meldet
+        (Adressen, Treiber, ros2_control, Ist-Werte), rechts, was er tun
+        soll (Auftrag in vier Stufen, Soll/Ist). Die Tasten rufen
+        _roboter_handlung; was frei und was ausgegraut ist, sagt allein
+        roboter_freigabe (_roboter_locks). Gesprochen wird mit dem Roboter in
+        roboter_verbindung, in eigenen Threads: dieser Thread fasst ROS nicht
+        an und wartet auf nichts -- der Takt (_roboter_takt) holt ab.
         """
         if self._show_window(self.roboter_window):
             return
         window = tk.Toplevel(self)
         self.roboter_window = window
-        window.title("Echter Roboter (Entwurf)")
+        window.title("Echter Roboter")
         window.configure(background=BG)
-        window.geometry("1040x800")
-        window.minsize(900, 640)
+        hoehe = max(760, min(980, self.winfo_screenheight() - 100))
+        window.geometry(f"1100x{hoehe}")
+        window.minsize(980, 700)
         window.protocol("WM_DELETE_WINDOW", self._roboter_schliessen)
         self.roboter_widgets = {name: [] for name in roboter_freigabe.ELEMENTE}
         self.roboter_schritte = {}
         self.roboter_wege = {}
+        self.roboter_controller_zeilen = None
 
         rahmen = ttk.Frame(window, padding=PAD)
         rahmen.pack(fill="both", expand=True)
@@ -9251,10 +9328,9 @@ class UrdfViewer(tk.Tk):
         innen.columnconfigure(0, weight=1)
         ttk.Label(innen, textvariable=self.roboter_zustand_var,
                   style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(innen, text="ENTWURF  --  die Tasten haben noch keine "
-                              "Funktion, sie zeigen nur die Sperren.",
-                  style="Muted.TLabel").grid(row=1, column=0, sticky="w",
-                                             pady=(2, 0))
+        ttk.Label(innen, textvariable=self.roboter_info_var,
+                  style="Muted.TLabel", wraplength=1000).grid(
+            row=1, column=0, sticky="w", pady=(2, 0))
 
         links = ttk.Frame(rahmen)
         links.grid(row=1, column=0, sticky="nsew", padx=(0, PAD), pady=(PAD, 0))
@@ -9265,7 +9341,9 @@ class UrdfViewer(tk.Tk):
 
         self._roboter_betriebsart(self._roboter_karte(links, "BETRIEBSART", 0))
         self._roboter_verbindung(self._roboter_karte(links, "VERBINDUNG", 1))
-        self._roboter_ist(self._roboter_karte(links, "IST-WERTE", 2, 1))
+        self._roboter_controller(self._roboter_karte(
+            links, "CONTROLLER (ros2_control)", 2))
+        self._roboter_ist(self._roboter_karte(links, "IST-WERTE", 3, 1))
         self._roboter_auftrag(self._roboter_karte(rechts, "AUFTRAG", 0))
         self._roboter_sollist(self._roboter_karte(rechts, "SOLL / IST", 1))
 
@@ -9274,6 +9352,7 @@ class UrdfViewer(tk.Tk):
         ttk.Button(unten, text="Schliessen", command=self._roboter_schliessen,
                    width=16).pack(side="right")
         self._roboter_locks()
+        self._roboter_takt_starten()
 
     def _roboter_karte(self, parent, titel, zeile, gewicht=0):
         """Karte mit Ueberschrift; liefert die Innenflaeche."""
@@ -9306,7 +9385,7 @@ class UrdfViewer(tk.Tk):
                 command=self._roboter_modus)).pack(side="left", padx=(0, 18))
         ttk.Label(innen, text="Im Modus Echter Roboter ist der Treiber die "
                               "einzige Quelle fuer den Achsstand:",
-                  style="Muted.TLabel", wraplength=420).grid(
+                  style="Muted.TLabel", wraplength=460).grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(10, 4))
         for zeile, (weg, text, _frei, _aus) in enumerate(
                 roboter_freigabe.SIM_WEGE, start=3):
@@ -9317,24 +9396,55 @@ class UrdfViewer(tk.Tk):
             status.grid(row=zeile, column=2, sticky="e", pady=1)
             self.roboter_wege[weg] = status
 
+    def _roboter_feld(self, innen, zeile, text, variable, element="verbindung",
+                      breite=24):
+        """Beschriftung und Eingabefeld; liefert das Feld."""
+        ttk.Label(innen, text=text, style="Card.TLabel").grid(
+            row=zeile, column=0, sticky="w", pady=3)
+        feld = self._entry(innen, width=breite)
+        feld.configure(textvariable=variable, justify="left")
+        feld.grid(row=zeile, column=1, columnspan=2, sticky="ew",
+                  padx=(10, 0), pady=3)
+        return self._roboter_merken(element, feld)
+
     def _roboter_verbindung(self, innen):
+        self._roboter_feld(innen, 1, "Roboter-IP", self.roboter_ip_var)
+        self._roboter_feld(innen, 2, "Eigene IP", self.roboter_eigene_var)
+        ttk.Label(innen, text="leer: die Adresse, ueber die dieser Rechner "
+                              "den Roboter erreicht (reverse_ip)",
+                  style="Muted.TLabel", wraplength=460).grid(
+            row=3, column=1, columnspan=2, sticky="w", padx=(10, 0))
+        ttk.Label(innen, text="Robotertyp", style="Card.TLabel").grid(
+            row=4, column=0, sticky="w", pady=3)
+        typ = ttk.Combobox(innen, textvariable=self.roboter_typ_var,
+                           values=roboter_verbindung.UR_TYPEN, width=10,
+                           state="readonly")
+        typ.grid(row=4, column=1, columnspan=2, sticky="w", padx=(10, 0),
+                 pady=3)
+        self._roboter_merken("verbindung", typ, "readonly")
+        schalter = ttk.Checkbutton(
+            innen, text="Treiber von der GUI starten (ur_robot_driver)",
+            variable=self.roboter_treiber_var)
+        schalter.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        self._roboter_merken("verbindung", schalter)
+        ttk.Label(innen, text="Aus: der Treiber laeuft schon (Terminal, "
+                              "Launchfile, roboter_gegenstelle.py). Die IP "
+                              "ist dann nur eine Probe.",
+                  style="Muted.TLabel", wraplength=460).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
         ttk.Label(innen, text="Aktion", style="Card.TLabel").grid(
-            row=1, column=0, sticky="w", pady=3)
+            row=7, column=0, sticky="w", pady=3)
         aktion = ttk.Combobox(innen, textvariable=self.roboter_aktion_var,
                               values=roboter_freigabe.AKTIONEN, width=44)
-        aktion.grid(row=1, column=1, columnspan=2, sticky="ew",
+        aktion.grid(row=7, column=1, columnspan=2, sticky="ew",
                     padx=(10, 0), pady=3)
         self._roboter_merken("verbindung", aktion)
-        ttk.Label(innen, text="Ist-Werte", style="Card.TLabel").grid(
-            row=2, column=0, sticky="w", pady=3)
-        ist = self._entry(innen, width=24)
-        ist.configure(textvariable=self.roboter_ist_var, justify="left")
-        ist.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(10, 0),
-                 pady=3)
-        self._roboter_merken("verbindung", ist)
+        self._roboter_feld(innen, 8, "Ist-Werte", self.roboter_ist_var)
+        self._roboter_feld(innen, 9, "Controller-Manager", self.roboter_cm_var)
 
         knoepfe = ttk.Frame(innen, style="Card.TFrame")
-        knoepfe.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        knoepfe.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self._roboter_merken("verbinden", ttk.Button(
             knoepfe, text="Verbinden", width=12,
             command=lambda: self._roboter_handlung("verbinden"))).pack(
@@ -9347,30 +9457,61 @@ class UrdfViewer(tk.Tk):
             knoepfe, background=SURFACE, font=("TkDefaultFont", 9, "bold"))
         self.roboter_verbunden_label.pack(side="right")
 
+    def _roboter_controller(self, innen):
+        """Die Controller des controller_manager und welcher fuer die Aktion
+        gebraucht wird. Umschalten nur im Stand."""
+        tabelle = self._make_table(innen, (
+            ("name", "Controller", 230, "w"),
+            ("typ", "Typ", 210, "w"),
+            ("zustand", "Zustand", 80, "w")))
+        tabelle.configure(height=5, selectmode="none")
+        tabelle.master.grid(row=1, column=0, columnspan=3, sticky="ew")
+        for tag, farbe in (("active", OK_GREEN), ("inactive", TEXT),
+                           ("warn", WARN), ("aus", DISABLED)):
+            tabelle.tag_configure(tag, foreground=farbe)
+        self.roboter_controller_table = tabelle
+        knopf = ttk.Button(innen, text="Controller der Aktion aktivieren",
+                           command=self._roboter_controller_umschalten)
+        knopf.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self._roboter_merken("controller", knopf)
+        ttk.Label(innen, text="Gefahren wird nur ueber den Controller der "
+                              "Aktion (◀) -- er muss active sein. Beim "
+                              "Umschalten verlieren die anderen "
+                              "Bewegungs-Controller ihre Achsen.",
+                  style="Muted.TLabel", wraplength=460).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
     def _roboter_ist(self, innen):
-        """Ist-Stand je Achse gegen den ersten Bahnpunkt. Im Entwurf ohne
-        Zahlen; ausgegraut, solange nicht verbunden."""
+        """Ist-Stand je Achse gegen den ersten Bahnpunkt; ausgegraut,
+        solange nicht verbunden."""
         innen.rowconfigure(1, weight=1)
         tabelle = self._make_table(innen, (
             ("name", "Gelenk", 150, "w"),
-            ("ist", "Ist", 75, "e"),
-            ("start", "Bahnstart", 85, "e"),
+            ("ist", "Ist", 95, "e"),
+            ("start", "Bahnstart", 95, "e"),
             ("diff", "Abweichung", 95, "e")))
         tabelle.configure(height=7, selectmode="none")
         tabelle.master.grid(row=1, column=0, columnspan=3, sticky="nsew")
-        tabelle.tag_configure("aus", foreground=DISABLED)
-        tabelle.tag_configure("an", foreground=TEXT)
+        for tag, farbe in (("aus", DISABLED), ("an", TEXT), ("weit", WARN)):
+            tabelle.tag_configure(tag, foreground=farbe)
         for joint in self.joints:
             if joint["type"] == "fixed" or joint["mimic"] is not None:
                 continue
             einheit = "deg" if is_rotational(joint) else "mm"
-            tabelle.insert("", "end", values=(
-                joint["name"], f"-- {einheit}", f"-- {einheit}", "--"))
+            tabelle.insert("", "end", iid=joint["name"], tags=("aus",),
+                           values=(joint["name"], f"-- {einheit}",
+                                   f"-- {einheit}", "--"))
         self.roboter_ist_table = tabelle
-        ttk.Label(innen, text="Die Schieberegler im Hauptfenster sollen hier "
-                              "nur noch mitlaufen.",
-                  style="Muted.TLabel", wraplength=420).grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.roboter_quelle_label = tk.Label(
+            innen, background=SURFACE, anchor="w", justify="left",
+            wraplength=460, font=("TkDefaultFont", 9))
+        self.roboter_quelle_label.grid(row=2, column=0, columnspan=3,
+                                       sticky="ew", pady=(6, 0))
+        ttk.Label(innen, text="Weicht ein Gelenk der Bahn im Namen vom Roboter "
+                              "ab, steht der Roboter-Name zusaetzlich in der "
+                              "Liste und die Bahn laesst sich nicht pruefen.",
+                  style="Muted.TLabel", wraplength=460).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
     def _roboter_auftrag(self, innen):
         ttk.Label(innen, text="Bahn", style="Card.TLabel").grid(
@@ -9381,20 +9522,35 @@ class UrdfViewer(tk.Tk):
         bahn.grid(row=1, column=1, columnspan=2, sticky="w", padx=(10, 0),
                   pady=3)
         self._roboter_merken("auftrag", bahn, "readonly")
-        ttk.Label(innen, text="Starttoleranz", style="Card.TLabel").grid(
+        ttk.Label(innen, text="CSV-Datei", style="Card.TLabel").grid(
             row=2, column=0, sticky="w", pady=3)
+        datei = ttk.Frame(innen, style="Card.TFrame")
+        datei.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(10, 0),
+                   pady=3)
+        datei.columnconfigure(0, weight=1)
+        csv = self._entry(datei, width=24)
+        csv.configure(textvariable=self.roboter_csv_var, justify="left")
+        csv.grid(row=0, column=0, sticky="ew")
+        self._roboter_merken("auftrag", csv)
+        waehlen = ttk.Button(datei, text="CSV...", width=8,
+                             command=self._roboter_csv_waehlen)
+        waehlen.grid(row=0, column=1, padx=(6, 0))
+        self._roboter_merken("auftrag", waehlen)
+        ttk.Label(innen, text="Starttoleranz", style="Card.TLabel").grid(
+            row=3, column=0, sticky="w", pady=3)
         feld = ttk.Frame(innen, style="Card.TFrame")
-        feld.grid(row=2, column=1, columnspan=2, sticky="w", padx=(10, 0),
+        feld.grid(row=3, column=1, columnspan=2, sticky="w", padx=(10, 0),
                   pady=3)
         toleranz = self._entry(feld, width=8)
         toleranz.configure(textvariable=self.roboter_tol_var)
         toleranz.pack(side="left")
         self._roboter_merken("auftrag", toleranz)
-        ttk.Label(feld, text="rad je Achse", style="Muted.TLabel").pack(
-            side="left", padx=(6, 0))
+        ttk.Label(feld, text=f"rad je Achse (hoechstens "
+                             f"{roboter_verbindung.TOLERANZ_MAX_RAD:g})",
+                  style="Muted.TLabel").pack(side="left", padx=(6, 0))
 
         stufen = ttk.Frame(innen, style="Card.TFrame")
-        stufen.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        stufen.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         stufen.columnconfigure(1, weight=1)
         for zeile, (schritt, text) in enumerate(roboter_freigabe.SCHRITTE):
             taste = self._flat_button(
@@ -9410,19 +9566,20 @@ class UrdfViewer(tk.Tk):
             self.roboter_schritte[schritt] = (taste, text, status)
 
         ttk.Label(innen, textvariable=self.roboter_hinweis_var,
-                  style="Muted.TLabel", wraplength=420).grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+                  style="Muted.TLabel", wraplength=460).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
 
         stopp = self._flat_button(
             innen, "STOPP   (Auftrag abbrechen)",
             lambda: self._roboter_handlung("stopp"),
             COLOR_STOP, COLOR_STOP_HOVER, width=28, height=2, size=13)
-        stopp.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        stopp.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(14, 0))
         self._roboter_merken("stopp", stopp)
-        ttk.Label(innen, text="Bricht das Goal ab. Die eigentliche Sicherung "
-                              "bleibt der Not-Halt am Teach Pendant.",
-                  style="Muted.TLabel", wraplength=420).grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(innen, text="Bricht das Ziel ab; der Roboter bremst im "
+                              "Controller. Die eigentliche Sicherung bleibt "
+                              "der Not-Halt am Teach Pendant.",
+                  style="Muted.TLabel", wraplength=460).grid(
+            row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
     def _roboter_sollist(self, innen):
         aufz = ttk.Checkbutton(innen, text="Soll/Ist aufzeichnen "
@@ -9438,19 +9595,29 @@ class UrdfViewer(tk.Tk):
                             command=self._roboter_export)
         export.grid(row=2, column=2, sticky="e", pady=(6, 0))
         self._roboter_merken("export", export)
+        ttk.Label(innen, textvariable=self.roboter_fahrt_var,
+                  style="Mono.TLabel", wraplength=460).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
     def _roboter_schliessen(self):
+        # Waehrend der Fahrt bleibt das Fenster: hier sitzt der STOPP.
+        if self.roboter.faehrt:
+            self._log("Echter Roboter: der Roboter faehrt -- erst STOPP, dann "
+                      "das Fenster schliessen", "warn")
+            return
         window = self.roboter_window
         self.roboter_window = None
         self.roboter_widgets = {}
         self.roboter_schritte = {}
         self.roboter_wege = {}
         self.roboter_ist_table = None
+        self.roboter_controller_table = None
+        self.roboter_quelle_label = None
         self.roboter_verbunden_label = None
         if window is not None and window.winfo_exists():
             window.destroy()
 
-    # -- Handlungen: schalten nur den Entwurfszustand weiter -----------------
+    # -- Handlungen ----------------------------------------------------------------
 
     def _roboter_extern(self):
         """Warum das Hauptfenster das Fahren verbietet, oder None."""
@@ -9461,25 +9628,351 @@ class UrdfViewer(tk.Tk):
         return None
 
     def _roboter_handlung(self, name):
-        f = self.roboter
-        handlung = {"verbinden": f.verbinden, "trennen": f.trennen,
-                    "pruefen": f.pruefen, "vorschau": f.vorschau_zeigen,
-                    "bestaetigen": f.bestaetigen,
-                    "fahren": lambda: f.fahren(self._roboter_extern()),
-                    "stopp": f.stoppen}[name]
-        if handlung():
-            self._log(f"Echter Roboter (Entwurf, ohne Wirkung): {name}",
-                      "info")
+        ablauf = {"verbinden": self._roboter_verbinden,
+                  "trennen": self._roboter_trennen,
+                  "pruefen": self._roboter_pruefen,
+                  "vorschau": self._roboter_vorschau,
+                  "bestaetigen": self._roboter_bestaetigen,
+                  "fahren": self._roboter_fahren,
+                  "stopp": self._roboter_stopp}[name]
+        ablauf()
         self._roboter_locks()
 
     def _roboter_modus(self):
         if not self.roboter.modus_setzen(self.roboter_modus_var.get()):
             self.roboter_modus_var.set(self.roboter.modus)
-        self._roboter_locks()
+        self._roboter_tf_anpassen()
+        self._update_locks()
+        self._roboter_takt_starten()
+
+    def _roboter_tf_anpassen(self):
+        """Im Modus Echter Roboter sendet der Treiber /tf und /joint_states.
+        Zwei Sender auf /joint_states verfaelschten den Ist-Stand, den die
+        Pruefung vor dem Fahren liest -- die GUI haelt deshalb ihre Ausgabe an
+        und nimmt sie beim Zurueckwechseln wieder auf."""
+        if self.roboter.echt and self.roboter_tf_vorher is None:
+            self.roboter_tf_vorher = self.send_tf.get()
+            self.send_tf.set(False)
+            self.ros.enabled = False
+            self._log("Betriebsart Echter Roboter: die GUI sendet weder TF "
+                      "noch /joint_states -- das tut der Treiber", "warn")
+        elif not self.roboter.echt and self.roboter_tf_vorher is not None:
+            self.send_tf.set(self.roboter_tf_vorher)
+            self.ros.enabled = self.roboter_tf_vorher
+            # Der letzte Zyklus liegt Minuten zurueck; ohne dies schlaegt der
+            # Wachhund an, bevor der erste neue gesendet ist.
+            self.ros.last_publish = None
+            self.roboter_tf_vorher = None
+            self._log("Betriebsart Simulation: TF-Ausgabe der GUI "
+                      + ("laeuft wieder" if self.ros.enabled else "bleibt aus"),
+                      "ok")
 
     def _roboter_auftrag_geaendert(self, *_args):
+        """Andere Bahn oder Toleranz: Pruefung und Vorschau gelten nicht
+        mehr, und der eingefrorene Auftrag auch nicht."""
         if self.roboter.auftrag_geaendert():
+            self.roboter_bahn = None
+            self.roboter_start = {}
+            self.roboter_vorschau_nr += 1
             self._roboter_locks()
+
+    def _roboter_csv_waehlen(self):
+        pfad = filedialog.askopenfilename(
+            parent=self.roboter_window, title="Bahn waehlen",
+            initialdir=BAHN_DIR if os.path.isdir(BAHN_DIR) else HIER,
+            filetypes=[("CSV-Bahn", "*.csv"), ("alle Dateien", "*.*")])
+        if pfad:
+            self.roboter_csv_var.set(pfad)
+            self.roboter_bahn_var.set(roboter_freigabe.BAHNQUELLEN[1])
+
+    # Verbinden und Trennen -------------------------------------------------------
+
+    def _roboter_verbinden(self):
+        if not self.roboter.freigaben()["verbinden"]:
+            return
+        if not self.ros.running:
+            self._log("Echter Roboter: ROS 2 laeuft nicht -- "
+                      + (self.ros.error or "kein Knoten"), "error")
+            return
+        self._roboter_tf_anpassen()
+        if self.roboter_treiber.alive:
+            self._log("Echter Roboter: ein Treiber dieser GUI laeuft noch, "
+                      "er wird beendet", "warn")
+            self.roboter_treiber.stop(aufraeumen=True)
+        angaben = {
+            "roboter_ip": self.roboter_ip_var.get(),
+            "eigene_ip": self.roboter_eigene_var.get(),
+            "ur_typ": self.roboter_typ_var.get(),
+            "treiber_starten": bool(self.roboter_treiber_var.get()),
+            "aktion": self.roboter_aktion_var.get().strip(),
+            "ist": self.roboter_ist_var.get().strip(),
+            "controller_manager": self.roboter_cm_var.get().strip(),
+        }
+        self.roboter.verbindung_beginnen()
+        self.roboter_aufbau = roboter_verbindung.Aufbau(
+            self.roboter_leitung, self.roboter_treiber, angaben)
+        self.roboter_aufbau.start()
+        self.roboter_info_var.set("Verbindung wird aufgebaut ...")
+        self._log("Echter Roboter: verbinde mit "
+                  + (angaben["roboter_ip"].strip() or "dem laufenden Treiber")
+                  + (" (Treiber wird gestartet)" if angaben["treiber_starten"]
+                     else " (Treiber laeuft schon)"), "info")
+        self._roboter_takt_starten()
+
+    def _roboter_trennen(self):
+        if not self.roboter.freigaben()["trennen"]:
+            return
+        self._roboter_abbauen()
+        self.roboter.trennen()
+        self.roboter_info_var.set("")
+        self._log("Echter Roboter: getrennt", "info")
+
+    def _roboter_abbauen(self):
+        """Aufbau abbrechen, Knoten und (eigenen) Treiber beenden. Erst der
+        Knoten -- er bricht ein offenes Ziel ab --, dann der Treiber."""
+        aufbau, self.roboter_aufbau = self.roboter_aufbau, None
+        if aufbau is not None:
+            aufbau.abbrechen()
+            if not aufbau.warten(10.0):
+                self._log("Echter Roboter: der Aufbau haengt noch in einem "
+                          "Schritt", "warn")
+            self._roboter_meldungen(aufbau)
+        self.roboter_leitung.stop()
+        if self.roboter_treiber.process is not None:
+            if self.roboter_treiber.alive:
+                self._log("Echter Roboter: Treiber wird beendet ...", "info")
+            self.roboter_treiber.stop()
+        self.roboter_bahn = None
+        self.roboter_start = {}
+        self.roboter_vorschau_nr += 1
+        self.roboter_still_seit = None
+        self.roboter_fahrt_var.set("")
+
+    def _roboter_meldungen(self, aufbau):
+        while aufbau.meldungen:
+            text, stufe = aufbau.meldungen.popleft()
+            self._log(f"Echter Roboter: {text}", stufe)
+
+    def _roboter_verloren(self, grund):
+        """Die Verbindung ist weg -- im Stand oder mitten in der Fahrt. Ein
+        offenes Ziel wird abgebrochen (soweit es noch geht), alles Gepruefte
+        ist hinfaellig."""
+        self._log(f"Echter Roboter: Verbindung verloren -- {grund}", "error")
+        self.roboter.verbindung_verloren()
+        self._roboter_abbauen()
+        if self.lock_reason == self.ROBOTER_SPERRE:
+            self._unlock()
+        self.roboter_info_var.set(f"Verbindung verloren: {grund}")
+        self._roboter_locks()
+
+    # Die vier Stufen ---------------------------------------------------------------
+
+    def _roboter_bahn_lesen(self):
+        """Die Bahn der gewaehlten Quelle: {"gelenke", "punkte", "quelle"}
+        oder None (der Grund steht im Protokoll)."""
+        try:
+            if self.roboter_bahn_var.get() == roboter_freigabe.BAHNQUELLEN[0]:
+                if not self.seq_points:
+                    raise bahn_uebergabe.UebergabeFehler(
+                        "keine geplante Folge vorhanden (erst 'Folge planen')")
+                gefuehrt = self.seq_points[0][1]
+                gelenke = [j["name"] for j in self.joints
+                           if j["type"] != "fixed" and j["mimic"] is None
+                           and j["name"] in gefuehrt]
+                punkte = bahn_uebergabe.aus_folge(gelenke, self.seq_points)
+                verfahren = (self.seq_herkunft or {}).get(
+                    "verfahren", self.seq_verfahren_geplant or "?")
+                quelle = f"geplante Folge ({verfahren})"
+            else:
+                pfad = self.roboter_csv_var.get().strip()
+                if not pfad:
+                    raise bahn_uebergabe.UebergabeFehler(
+                        "keine CSV-Datei gewaehlt ('CSV...')")
+                gelenke, punkte, _kopplungen = bahn_uebergabe.aus_csv(pfad)
+                quelle = f"CSV {os.path.basename(pfad)}"
+        except (bahn_uebergabe.UebergabeFehler, OSError, ValueError) as exc:
+            self._log(f"Echter Roboter: Bahn nicht lesbar: {exc}", "error")
+            return None
+        return {"gelenke": gelenke, "punkte": punkte, "quelle": quelle}
+
+    def _roboter_grenzen(self, gelenke):
+        """Grenzen der URDF fuer die Gelenke der Bahn."""
+        return {j["name"]: {"lower": j["lower"], "upper": j["upper"],
+                            "velocity": j["velocity"],
+                            "kontinuierlich": not j["has_limit"]}
+                for j in self.joints if j["name"] in gelenke}
+
+    def _roboter_pruefen(self):
+        """Stufe 1: Bahn lesen, gegen Ist-Stand und URDF-Grenzen pruefen und
+        einfrieren. Was hier gelesen wird, ist, was spaeter gezeigt,
+        bestaetigt und gefahren wird."""
+        if not self.roboter.freigaben()["pruefen"]:
+            return
+        self.roboter_bahn = None
+        self.roboter_start = {}
+        self.roboter_vorschau_nr += 1
+        leitung = self.roboter_leitung
+        try:
+            toleranz = roboter_verbindung.toleranz_lesen(
+                self.roboter_tol_var.get())
+        except roboter_verbindung.RoboterFehler as exc:
+            self._log(f"Echter Roboter: {exc}", "error")
+            return
+        bahn = self._roboter_bahn_lesen()
+        if bahn is None:
+            return
+        ist, alter = leitung.ist()
+        if ist is None or alter > roboter_verbindung.IST_VERALTET_S:
+            self._log(f"Echter Roboter: keine frischen Ist-Werte auf "
+                      f"{leitung.themen['ist']}"
+                      + ("" if alter is None else f" (Alter {alter:.1f} s)"),
+                      "error")
+            return
+        fremde = [n for n in leitung.sender()
+                  if n != roboter_verbindung.EIGENER_KNOTEN]
+        if len(fremde) > 1:
+            self._log(f"Echter Roboter: mehrere Sender auf "
+                      f"{leitung.themen['ist']}: {', '.join(fremde)} -- der "
+                      f"Ist-Stand waere nicht eindeutig. Die anderen "
+                      f"beenden.", "error")
+            return
+        gelenke, punkte = bahn["gelenke"], bahn["punkte"]
+        ok, zeilen, text = roboter_verbindung.start_pruefen(
+            gelenke, ist, punkte, toleranz)
+        self.roboter_start = {g: s for g, _i, s, _d in zeilen}
+        if not ok:
+            self._log(f"Echter Roboter: {text}", "error")
+            return
+        ok, meldungen = roboter_verbindung.grenzen_pruefen(
+            gelenke, punkte, self._roboter_grenzen(gelenke))
+        if not ok:
+            self.roboter_start = {}
+            for meldung in meldungen:
+                self._log(f"Echter Roboter: Bahn ausserhalb der Grenzen der "
+                          f"URDF -- {meldung}", "error")
+            return
+        liste, _fehler, _alter = leitung.controller()
+        soll = roboter_verbindung.controller_aus_aktion(
+            leitung.themen["aktion"])
+        if liste is not None and soll in liste and liste[soll][0] != "active":
+            self.roboter_start = {}
+            self._log(f"Echter Roboter: Controller {soll} ist "
+                      f"'{liste[soll][0]}' -- erst unter CONTROLLER "
+                      f"aktivieren", "error")
+            return
+        weitere = [n for n in ist if n not in gelenke]
+        if weitere:
+            self._log(f"Echter Roboter: der Roboter meldet auch "
+                      f"{', '.join(weitere)}, die Bahn fuehrt sie nicht -- "
+                      f"der Controller lehnt ab, wenn er sie braucht", "warn")
+        self.roboter_bahn = bahn
+        self.roboter.pruefen()
+        self._log(f"Echter Roboter: {text}; Bahn {len(punkte)} Punkte, "
+                  f"{punkte[-1][0]:.2f} s, {bahn['quelle']}", "ok")
+
+    def _roboter_vorschau(self):
+        """Stufe 2: DisplayTrajectory an RViz. Zaehlt erst, wenn RViz (oder
+        wer sonst die Anzeige abonniert hat) sie empfangen haben -- die
+        Antwort kommt ueber den Takt (_roboter_ereignis)."""
+        if not self.roboter.freigaben()["vorschau"]:
+            return
+        bahn = self.roboter_bahn
+        if bahn is None:
+            self._log("Echter Roboter: kein gepruefter Auftrag", "error")
+            return
+        ist, _alter = self.roboter_leitung.ist()
+        self.roboter_vorschau_nr += 1
+        fehler = self.roboter_leitung.vorschau(
+            bahn["gelenke"], bahn["punkte"],
+            self.robot_name or self.robot_var.get(), dict(ist or {}),
+            self.moveit_srdf or "", self.roboter_vorschau_nr)
+        if fehler:
+            self._log(f"Echter Roboter: {fehler}", "error")
+            return
+        self._log("Echter Roboter: Vorschau gesendet, warte auf RViz ...",
+                  "info")
+
+    def _roboter_bestaetigen(self):
+        """Stufe 3: ein Mensch sagt, dass der Arbeitsraum frei ist."""
+        if not self.roboter.freigaben()["bestaetigen"]:
+            return
+        bahn = self.roboter_bahn
+        if bahn is None:
+            self._log("Echter Roboter: kein gepruefter Auftrag", "error")
+            return
+        ziel = self.roboter_ip_var.get().strip() or "dem laufenden Treiber"
+        frage = (f"Roboter: {ziel}\n"
+                 f"Bahn: {len(bahn['punkte'])} Punkte, "
+                 f"{bahn['punkte'][-1][0]:.1f} s ({bahn['quelle']})\n\n"
+                 f"- Der Arbeitsraum ist frei.\n"
+                 f"- Der Not-Halt ist in Reichweite.\n"
+                 f"- Der Speed-Slider am Teach Pendant steht niedrig.\n"
+                 f"- Am Teach Pendant laeuft das Programm mit "
+                 f"'External Control'.\n\n"
+                 f"Nach 'Fahren' bewegt sich der Roboter sofort.\n"
+                 f"Bestaetigen?")
+        if messagebox.askyesno("Echter Roboter: bestaetigen", frage,
+                               parent=self.roboter_window or self,
+                               icon="warning", default="no"):
+            self.roboter.bestaetigen()
+            self._log("Echter Roboter: bestaetigt", "info")
+
+    def _roboter_fahren(self):
+        """Stufe 4: das Ziel an den Controller. RoboterLeitung.fahren prueft
+        noch einmal gegen frische Ist-Werte; scheitert das, ist die Pruefung
+        hinfaellig und beginnt von vorn."""
+        extern = self._roboter_extern()
+        if not self.roboter.freigaben(extern)["fahren"]:
+            if extern is not None:
+                self._log(f"Echter Roboter: Fahren gesperrt: {extern}",
+                          "warn")
+            return
+        bahn = self.roboter_bahn
+        if bahn is None:
+            self._log("Echter Roboter: kein gepruefter Auftrag", "error")
+            self.roboter.auftrag_geaendert()
+            return
+        try:
+            toleranz = roboter_verbindung.toleranz_lesen(
+                self.roboter_tol_var.get())
+        except roboter_verbindung.RoboterFehler as exc:
+            self._log(f"Echter Roboter: {exc}", "error")
+            return
+        soll_ist = None
+        if self.roboter.aufzeichnen:
+            einheiten = {
+                j["name"]: (("deg", math.degrees(1.0)) if is_rotational(j)
+                            else ("mm", 1000.0))
+                for j in self._sensoren_modellgelenke()}
+            soll_ist = roboter_verbindung.SollIst(
+                bahn["gelenke"], einheiten,
+                {"roboter": self.robot_name or "",
+                 "adresse": self.roboter_ip_var.get().strip(),
+                 "aktion": self.roboter_leitung.themen["aktion"],
+                 "bahn": bahn["quelle"],
+                 "starttoleranz_rad": f"{toleranz:g}"})
+        fehler = self.roboter_leitung.fahren(
+            bahn["gelenke"], bahn["punkte"], toleranz, soll_ist)
+        if fehler:
+            self._log(f"Echter Roboter: Fahren abgelehnt -- {fehler}", "error")
+            self.roboter.auftrag_geaendert()
+            self.roboter_bahn = None
+            return
+        self.roboter.fahren(extern)
+        self._lock(self.ROBOTER_SPERRE)
+        self._log(f"Echter Roboter: FAHRT gestartet, {bahn['quelle']}, "
+                  f"{bahn['punkte'][-1][0]:.2f} s", "warn")
+
+    def _roboter_stopp(self, grund="STOPP"):
+        """Das Ziel abbrechen. Nicht auf die Antwort warten: der Roboter
+        bremst im Controller, das Ergebnis kommt ueber den Takt."""
+        self.roboter_leitung.stoppen()
+        beendet = self.roboter.stoppen()
+        if self.lock_reason == self.ROBOTER_SPERRE:
+            self._unlock()
+        if beendet:
+            self._log(f"Echter Roboter: {grund} -- das Ziel wird abgebrochen",
+                      "warn")
 
     def _roboter_aufzeichnen(self):
         if not self.roboter.aufzeichnen_setzen(self.roboter_aufz_var.get()):
@@ -9487,10 +9980,188 @@ class UrdfViewer(tk.Tk):
         self._roboter_locks()
 
     def _roboter_export(self):
-        self._log("Echter Roboter (Entwurf): Export hat noch keine Funktion",
-                  "warn")
+        aufzeichnung = self.roboter_leitung.soll_ist
+        if aufzeichnung is None or aufzeichnung.anzahl() == 0:
+            self._log("Echter Roboter: keine Soll/Ist-Zeilen zum Exportieren",
+                      "warn")
+            return
+        pfad = filedialog.asksaveasfilename(
+            parent=self.roboter_window, title="Soll/Ist exportieren",
+            initialdir=BAHN_DIR if os.path.isdir(BAHN_DIR) else HIER,
+            initialfile=f"sollist_{datetime.now():%Y%m%d_%H%M%S}.csv",
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not pfad:
+            return
+        try:
+            zeilen = aufzeichnung.schreiben(pfad)
+        except OSError as exc:
+            self._log(f"Echter Roboter: Export fehlgeschlagen: {exc}", "error")
+            return
+        self._log(f"Echter Roboter: {zeilen} Soll/Ist-Zeilen -> {pfad}", "ok")
 
-    # -- Anzeige ---------------------------------------------------------------
+    def _roboter_controller_umschalten(self):
+        """Den Controller der Aktion aktivieren, die anderen Bewegungs-
+        Controller dafuer abschalten -- nur im Stand, nach einer Frage."""
+        if not self.roboter.freigaben()["controller"]:
+            return
+        leitung = self.roboter_leitung
+        ziel = roboter_verbindung.controller_aus_aktion(
+            leitung.themen["aktion"])
+        liste, _fehler, _alter = leitung.controller()
+        try:
+            aktivieren, deaktivieren, text = roboter_verbindung.umschalt_plan(
+                liste, ziel)
+        except roboter_verbindung.RoboterFehler as exc:
+            self._log(f"Echter Roboter: {exc}", "error")
+            return
+        if not aktivieren:
+            self._log(f"Echter Roboter: {text}", "info")
+            return
+        if not messagebox.askyesno(
+                "Echter Roboter: Controller umschalten",
+                f"{text}.\n\nDer Roboter steht; danach folgt dem anderen "
+                f"Controller kein Ziel mehr. Umschalten?",
+                parent=self.roboter_window or self, default="no"):
+            return
+        fehler = leitung.controller_umschalten(aktivieren, deaktivieren)
+        if fehler:
+            self._log(f"Echter Roboter: {fehler}", "error")
+        else:
+            self._log(f"Echter Roboter: {text} ...", "info")
+
+    # -- Takt ------------------------------------------------------------------------
+
+    def _roboter_takt_starten(self):
+        if self.roboter_job is None:
+            self.roboter_job = self.after(100, self._roboter_takt)
+
+    def _roboter_takt_noetig(self):
+        f = self.roboter
+        offen = (self.roboter_window is not None
+                 and self.roboter_window.winfo_exists())
+        return (f.verbunden or f.verbindet or f.faehrt
+                or self.roboter_aufbau is not None or offen)
+
+    def _roboter_takt(self):
+        """Zehnmal je Sekunde. Holt ab, was die Threads der Verbindung
+        melden, wacht ueber die Verbindung und zeigt an. Greift nie auf ROS
+        zu."""
+        self.roboter_job = None
+        try:
+            self._roboter_takt_rumpf()
+        except Exception:
+            zeilen = traceback.format_exc().strip().split("\n")
+            self._log("Echter Roboter: Fehler im Takt: " + " | ".join(zeilen[-2:]),
+                      "error")
+        finally:
+            if self._roboter_takt_noetig():
+                self.roboter_job = self.after(100, self._roboter_takt)
+
+    def _roboter_takt_rumpf(self):
+        leitung = self.roboter_leitung
+        while leitung.fehler:
+            self._log(f"Echter Roboter: {leitung.fehler.popleft()}", "error")
+        while leitung.ereignisse:
+            art, daten = leitung.ereignisse.popleft()
+            self._roboter_ereignis(art, daten)
+        aufbau = self.roboter_aufbau
+        if aufbau is not None:
+            self._roboter_aufbau_pruefen(aufbau)
+        elif self.roboter.verbunden:
+            self._roboter_wache()
+        self._roboter_anzeige()
+
+    def _roboter_ereignis(self, art, daten):
+        if art == "angenommen":
+            self._log(f"Echter Roboter: {daten['text']}", "info")
+        elif art == "vorschau":
+            if daten.get("nummer") != self.roboter_vorschau_nr:
+                return                      # eine alte, inzwischen ueberholt
+            if daten["ok"]:
+                self.roboter.vorschau_zeigen()
+                self._log(f"Echter Roboter: {daten['text']}", "ok")
+            else:
+                self._log(f"Echter Roboter: {daten['text']} -- die Vorschau "
+                          f"zaehlt erst, wenn sie jemand empfangen hat",
+                          "warn")
+        elif art == "ergebnis":
+            self._roboter_ergebnis(daten)
+        elif art == "verloren":
+            if self.roboter.verbunden:
+                self._roboter_verloren(daten["text"])
+        elif art == "umschalten":
+            self._log(f"Echter Roboter: {daten['text']}",
+                      "ok" if daten["ok"] else "error")
+        self._roboter_locks()
+
+    def _roboter_ergebnis(self, daten):
+        stufe = ("ok" if daten["ok"]
+                 else "warn" if daten.get("abgebrochen") else "error")
+        self._log(f"Echter Roboter: Ergebnis -- {daten['text']}", stufe)
+        self.roboter.stoppen()               # Fahrtende; ohne Fahrt wirkungslos
+        if self.lock_reason == self.ROBOTER_SPERRE:
+            self._unlock()
+        aufzeichnung = self.roboter_leitung.soll_ist
+        if aufzeichnung is not None and self.roboter.aufzeichnung:
+            self._log(f"Echter Roboter: {aufzeichnung.anzahl()} Soll/Ist-Zeilen "
+                      f"aufgezeichnet" + (" (Deckel erreicht)"
+                                          if aufzeichnung.voll else "")
+                      + ", Export... schreibt sie als CSV", "info")
+
+    def _roboter_aufbau_pruefen(self, aufbau):
+        """Aufbau im Hintergrund: Meldungen abholen, Ausgang auswerten."""
+        zustand = aufbau.zustand           # vor den Meldungen lesen
+        self._roboter_meldungen(aufbau)
+        if zustand == "laeuft":
+            self.roboter_info_var.set(aufbau.text)
+            return
+        self.roboter_aufbau = None
+        if zustand == "bereit":
+            self.roboter.verbinden()
+            self.roboter_still_seit = None
+            self.roboter_info_var.set("")
+            self._log("Echter Roboter: verbunden", "ok")
+        else:
+            if aufbau.treiber_gestartet:
+                for zeile in self.roboter_treiber.log_tail(8):
+                    self._log(f"Treiber: {zeile}", "warn")
+                if self.roboter_treiber.logfile:
+                    self._log(f"Echter Roboter: Protokoll des Treibers: "
+                              f"{self.roboter_treiber.logfile}", "info")
+            self._roboter_abbauen()
+            self.roboter.trennen()
+            self.roboter_info_var.set(f"Nicht verbunden: {aufbau.text}")
+            self._log("Echter Roboter: nicht verbunden", "warn")
+        self._roboter_locks()
+
+    def _roboter_wache(self):
+        """Verbunden: lebt der Treiber, kommen Ist-Werte, ist die Aktion da?
+        Ein Roboter, der schweigt, ist verloren -- auch wenn er fuhr."""
+        leitung = self.roboter_leitung
+        grund = None
+        treiber = self.roboter_treiber
+        if treiber.process is not None and not treiber.alive:
+            grund = f"der Treiber hat sich beendet (Code {treiber.returncode()})"
+        elif not leitung.running:
+            grund = "der Knoten laeuft nicht mehr"
+        else:
+            _ist, alter = leitung.ist()
+            if alter is None or alter > roboter_verbindung.VERLOREN_S:
+                grund = ("keine Ist-Werte" if alter is None
+                         else f"keine Ist-Werte seit {alter:.1f} s")
+            elif not leitung.stand()["server"]:
+                jetzt = time.monotonic()
+                self.roboter_still_seit = self.roboter_still_seit or jetzt
+                if jetzt - self.roboter_still_seit > roboter_verbindung.VERLOREN_S:
+                    grund = "die Aktion des Controllers ist weg"
+            else:
+                self.roboter_still_seit = None
+        if grund is not None:
+            if self.roboter.faehrt:
+                self._log("Echter Roboter: Fahrt abgebrochen", "error")
+            self._roboter_verloren(grund)
+
+    # -- Anzeige -----------------------------------------------------------------------
 
     def _roboter_abzeichen(self):
         """Betriebsart im Kopf des Hauptfensters."""
@@ -9519,13 +10190,16 @@ class UrdfViewer(tk.Tk):
 
     def _roboter_locks(self):
         """Einzige Stelle, an der das Fenster 'Echter Roboter' scharf oder
-        stumpf wird. Gerufen aus _update_locks und nach jeder Handlung."""
+        stumpf wird. Gerufen aus _update_locks, nach jeder Handlung und aus
+        dem Takt."""
         f = self.roboter
         extern = self._roboter_extern()
         frei = f.freigaben(extern)
         self.roboter_zustand_var.set(f.zustand_text())
         self.roboter_hinweis_var.set(f.hinweis(extern))
         self._roboter_abzeichen()
+        if self.tf_check is not None and self.tf_check.winfo_exists():
+            self.tf_check.configure(state="disabled" if f.echt else "normal")
         if self.roboter_window is None or not self.roboter_window.winfo_exists():
             return
 
@@ -9556,16 +10230,141 @@ class UrdfViewer(tk.Tk):
 
         label = self.roboter_verbunden_label
         if label is not None and label.winfo_exists():
-            label.configure(
-                text="● verbunden" if f.verbunden
-                else "○ nicht verbunden",
-                foreground=OK_GREEN if f.verbunden else DISABLED)
+            if f.verbunden:
+                label.configure(text="● verbunden", foreground=OK_GREEN)
+            elif f.verbindet:
+                label.configure(text="◐ verbindet ...", foreground=WARN)
+            else:
+                label.configure(text="○ nicht verbunden", foreground=DISABLED)
+
+    @staticmethod
+    def _roboter_zahl(joint, wert, vorzeichen=False):
+        """Lage oder Abweichung als Text samt Einheit (deg bzw. mm)."""
+        drehung = is_rotational(joint)
+        einheit = "deg" if drehung else "mm"
+        if wert is None:
+            return f"-- {einheit}"
+        zahl = math.degrees(wert) if drehung else wert * 1000.0
+        return f"{zahl:+.3f} {einheit}" if vorzeichen else \
+            f"{zahl:.3f} {einheit}"
+
+    def _roboter_anzeige(self):
+        """Tabellen und Fortschritt aus den Werten der Leitung."""
+        if self.roboter_window is None or not self.roboter_window.winfo_exists():
+            return
+        f = self.roboter
+        leitung = self.roboter_leitung
+        ist, alter = leitung.ist() if f.verbunden else (None, None)
+        frisch = (ist is not None
+                  and alter <= roboter_verbindung.VERLOREN_S)
 
         tabelle = self.roboter_ist_table
         if tabelle is not None and tabelle.winfo_exists():
-            tag = ("an",) if frei["ist_werte"] else ("aus",)
-            for zeile in tabelle.get_children():
-                tabelle.item(zeile, tags=tag)
+            try:
+                toleranz = roboter_verbindung.toleranz_lesen(
+                    self.roboter_tol_var.get())
+            except roboter_verbindung.RoboterFehler:
+                toleranz = None
+            modell = {j["name"]: j for j in self._sensoren_modellgelenke()}
+            vorhanden = set(tabelle.get_children())
+            # Namen, die der Roboter meldet und das Modell nicht kennt,
+            # stehen zusaetzlich da: so ist ein Namensfehler zu sehen.
+            for name in (ist or {}):
+                if name not in modell and name not in vorhanden:
+                    tabelle.insert("", "end", iid=name, values=(name, "", "",
+                                                                ""))
+            for name in tabelle.get_children():
+                joint = modell.get(name, {"type": "revolute"})
+                wert = (ist or {}).get(name)
+                start = self.roboter_start.get(name)
+                diff = (wert - start if wert is not None and start is not None
+                        else None)
+                weit = (diff is not None and toleranz is not None
+                        and abs(diff) > toleranz)
+                tabelle.item(name, tags=(
+                    "aus" if not frisch else "weit" if weit else "an",),
+                    values=(name if name in modell else f"{name}  (nicht im Modell)",
+                            self._roboter_zahl(joint, wert),
+                            self._roboter_zahl(joint, start),
+                            self._roboter_zahl(joint, diff, True)
+                            if diff is not None else "--"))
+
+        quelle = getattr(self, "roboter_quelle_label", None)
+        if quelle is not None and quelle.winfo_exists():
+            sender = [n for n in leitung.sender()
+                      if n != roboter_verbindung.EIGENER_KNOTEN] \
+                if f.verbunden else []
+            if not f.verbunden:
+                quelle.configure(text="")
+            elif not frisch:
+                quelle.configure(text="keine frischen Ist-Werte",
+                                 foreground=WARN)
+            elif len(sender) > 1:
+                quelle.configure(
+                    text=f"Ist-Werte von {len(sender)} Sendern: "
+                         f"{', '.join(sender)} -- nicht eindeutig",
+                    foreground=COLOR_STOP)
+            else:
+                quelle.configure(
+                    text=f"Ist-Werte auf {leitung.themen['ist']} von "
+                         f"{', '.join(sender) or 'unbekannt'}, Alter "
+                         f"{alter * 1000:.0f} ms", foreground=MUTED)
+
+        ctl = self.roboter_controller_table
+        if ctl is not None and ctl.winfo_exists():
+            liste = leitung.controller()[0] if f.verbunden else None
+            ziel = (roboter_verbindung.controller_aus_aktion(
+                leitung.themen["aktion"]) if f.verbunden else "")
+            zeilen = (tuple(sorted((n, t, z) for n, (z, t)
+                                   in (liste or {}).items())), ziel,
+                      f.verbunden)
+            if zeilen != self.roboter_controller_zeilen:
+                self.roboter_controller_zeilen = zeilen
+                for zeile in ctl.get_children():
+                    ctl.delete(zeile)
+                for name, typ, zustand in zeilen[0]:
+                    ist_ziel = name == ziel
+                    tag = (zustand if zustand in ("active", "inactive")
+                           else "warn")
+                    if ist_ziel and zustand != "active":
+                        tag = "warn"
+                    ctl.insert("", "end", tags=(tag,), values=(
+                        f"{name}  ◀" if ist_ziel else name, typ, zustand))
+
+        info = leitung.fahrt_info() if f.verbunden else {}
+        if info.get("aktiv"):
+            text = f"● Fahrt {info['dauer_s']:.1f} s"
+            if info.get("t_soll") is not None:
+                text += (f"   Bahnzeit {info['t_soll']:.2f} von "
+                         f"{info['dauer_bahn_s']:.2f} s")
+            if info.get("fehler_max_rad") is not None:
+                text += (f"   groesster Fehler "
+                         f"{math.degrees(info['fehler_max_rad']):.3f} deg")
+            text += f"   Soll/Ist {info['zeilen']} Zeilen"
+            self.roboter_fahrt_var.set(text)
+        elif f.aufzeichnung and leitung.soll_ist is not None:
+            self.roboter_fahrt_var.set(
+                f"Soll/Ist: {leitung.soll_ist.anzahl()} Zeilen bereit zum "
+                f"Export")
+        else:
+            self.roboter_fahrt_var.set("")
+
+    def _roboter_beenden(self):
+        """Beim Beenden der GUI: ein offenes Ziel abbrechen, Knoten und
+        Treiber beenden. Vor RosBridge.shutdown -- der Knoten haengt an
+        deren Kontext."""
+        if self.roboter_job is not None:
+            self.after_cancel(self.roboter_job)
+            self.roboter_job = None
+        if self.roboter.faehrt:
+            self._log("Echter Roboter: GUI wird beendet, das Ziel wird "
+                      "abgebrochen", "warn")
+        aufbau, self.roboter_aufbau = self.roboter_aufbau, None
+        if aufbau is not None:
+            aufbau.abbrechen()
+            aufbau.warten(10.0)
+        self.roboter_leitung.stop()            # bricht ein offenes Ziel ab
+        self.roboter_treiber.stop(aufraeumen=True)
 
     # ----------------------------------------------------------------------
     # Sensoren (seit 2.6)
@@ -12527,6 +13326,13 @@ class UrdfViewer(tk.Tk):
             self._log(error, "warn")
 
     def _toggle_tf(self):
+        if self.roboter.echt:
+            # Im Modus Echter Roboter sendet der Treiber /tf und /joint_states.
+            self.send_tf.set(False)
+            self.ros.enabled = False
+            self._log("TF-Ausgabe bleibt aus: in der Betriebsart Echter "
+                      "Roboter senden der Treiber, nicht die GUI", "warn")
+            return
         self.ros.enabled = self.send_tf.get()
         if not self.send_tf.get():
             self._log("TF-Ausgabe angehalten. RViz verliert nach der Cache-Zeit "
@@ -12624,7 +13430,10 @@ class UrdfViewer(tk.Tk):
         # und dann wird er beim naechsten Start eingesammelt.
         self._close_drive()
         self._close_sequence()
-        # Der Sensorleser haengt am Kontext der RosBridge: vor ihr beenden.
+        # Knoten und Leser haengen am Kontext der RosBridge: vor ihr beenden.
+        # Der Roboter zuerst -- ein offenes Ziel wird dabei abgebrochen und
+        # ein von der GUI gestarteter Treiber beendet.
+        self._roboter_beenden()
         self._sensoren_schliessen()
         self.totg.aufraeumen()
         self.intrinsic.aufraeumen()

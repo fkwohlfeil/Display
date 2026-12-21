@@ -21,6 +21,7 @@ import unittest
 
 import bahn_uebergabe
 import copp_folge
+import roboter_freigabe
 import sequenz
 import totg_folge
 from totg_prozess import TotgProzess
@@ -160,6 +161,7 @@ class Ersatz(Methoden):
         self.uebergabe_aktion_an = Var(False)
         self.uebergabe_aktion_var = Var("/c/follow_joint_trajectory")
         self.uebergabe_anzeige_an = Var(True)
+        self.roboter = roboter_freigabe.Freigabe()        # Betriebsart Simulation
 
     def _busy(self):
         return self.besetzt

@@ -1,15 +1,21 @@
 """roboter_freigabe -- Betriebsart Echter Roboter: was frei ist, was gesperrt.
 
-Seit 2.6. Entwurf: das Fenster 'Echter Roboter' hat noch keine Funktion.
-Seine Tasten schalten nur den Zustand in dieser Klasse weiter; welches
-Bedienelement daraus frei oder gesperrt (ausgegraut) folgt, steht allein
-hier. Kein Tkinter, kein ROS -- test_roboter_freigabe.py laeuft ohne
-Bildschirm und ohne gesourctes Environment.
+Seit 2.6. Die Sperrlogik des Fensters 'Echter Roboter'. Kein Tkinter, kein
+ROS -- test_roboter_freigabe.py laeuft ohne Bildschirm und ohne gesourctes
+Environment. Die Handlungen hier schalten nur den Zustand weiter; was
+wirklich geschieht (Treiber starten, Ist-Stand pruefen, Ziel senden), tut
+urdf_gui.py mit roboter_verbindung.py -- und ruft diese Klasse, erst wenn es
+gelang. Welches Bedienelement daraus frei oder gesperrt (ausgegraut) ist,
+steht allein hier.
 
 Ablauf im Modus Echter Roboter, jede Stufe gibt erst die naechste frei:
 
     Verbinden -> 1 Startzustand pruefen -> 2 Vorschau in RViz
               -> 3 Bestaetigen -> 4 Fahren -> STOPP
+
+Verbinden dauert: der Treiber faehrt hoch, die Steuerung meldet sich. In
+dieser Zeit ist der Zustand 'verbindet'; aus ihm geht es zu 'verbunden'
+(verbinden) oder zurueck (trennen, wenn es scheitert oder abgebrochen wird).
 
 Was eine Stufe zuruecksetzt:
 
@@ -17,26 +23,32 @@ Was eine Stufe zuruecksetzt:
       woanders, der Startzustand ist neu zu pruefen.
     - Ein geaenderter Auftrag (andere Bahn, andere Starttoleranz) setzt
       1 bis 3 ebenso zurueck: geprueft und gezeigt wurde der alte.
+    - Reisst die Verbindung ab (verbindung_verloren), ist alles zurueck.
 
 Gesperrt bleibt ausserdem:
 
-    - Die Betriebsart, solange verbunden ist. Wer wechseln will, trennt
-      zuerst -- ein Wechsel mitten in der Verbindung liesse offen, wer die
-      Achsen gerade fuehrt.
-    - Aktion und Ist-Thema, solange verbunden ist. Sie legen fest, mit wem
-      gesprochen wird.
+    - Die Betriebsart, solange verbunden wird oder verbunden ist. Wer
+      wechseln will, trennt zuerst -- ein Wechsel mitten in der Verbindung
+      liesse offen, wer die Achsen gerade fuehrt.
+    - Adressen, Aktion und Ist-Thema, solange verbunden wird oder verbunden
+      ist. Sie legen fest, mit wem gesprochen wird.
+    - Das Umschalten der Controller, solange der Roboter faehrt.
     - Fahren, solange im Hauptfenster STOP gedrueckt ist oder dort selbst
       eine Fahrt laeuft (extern_grund).
     - Waehrend der Fahrt alles ausser STOPP.
 
 Im Modus Echter Roboter gesperrt sind die Wege, auf denen die Oberflaeche
 die Achsen selbst stellt: eigene TF-Ausgabe, Abspielen ueber /joint_states,
-Schieberegler. Das Fenster zeigt das an (SIM_WEGE); das Hauptfenster
-bleibt in diesem Entwurf unberuehrt.
+Schieberegler. Das Fenster zeigt das an (SIM_WEGE), und urdf_gui.py setzt es
+durch: es haelt die TF-Ausgabe an und sperrt die Sollwertfelder. Zwei
+Sender auf /joint_states -- die GUI und der Treiber -- waeren genau das, was
+den Ist-Stand verfaelscht.
 """
 
 # Muss zu MODUL_STAENDE in urdf_gui.py passen.
-STAND = 1
+# 2: Zustand 'verbindet', verbindung_beginnen/verbindung_verloren, Element
+#    'controller'; die Handlungen wirken jetzt (vorher Entwurf).
+STAND = 2
 
 MODUS_SIM = "sim"
 MODUS_ECHT = "echt"
@@ -74,11 +86,11 @@ SIM_WEGE = (("tf", "Eigene TF-Ausgabe der GUI", "aktiv", "aus"),
 # Alle Bedienelemente, die freigaben() kennt.
 ELEMENTE = ("modus", "verbinden", "trennen", "verbindung", "auftrag",
             "pruefen", "vorschau", "bestaetigen", "fahren", "stopp",
-            "aufzeichnen", "export", "ist_werte")
+            "aufzeichnen", "export", "ist_werte", "controller")
 
 
 class Freigabe:
-    """Zustand des Entwurfs und die Freigaben, die daraus folgen.
+    """Zustand der Betriebsart und die Freigaben, die daraus folgen.
 
     Jede Handlung liefert True, wenn sie angenommen wurde, sonst False und
     aendert nichts. Die Oberflaeche ruft sie nur bei freier Taste; die
@@ -87,6 +99,7 @@ class Freigabe:
 
     def __init__(self):
         self.modus = MODUS_SIM
+        self.verbindet = False              # Verbindung wird aufgebaut
         self.verbunden = False
         self.geprueft = False
         self.vorschau = False
@@ -114,11 +127,12 @@ class Freigabe:
         (STOP gedrueckt, eigene Fahrt laeuft), sonst None.
         """
         ruhig = not self.faehrt
+        offen = not self.verbunden and not self.verbindet
         return {
-            "modus": not self.verbunden and ruhig,
-            "verbinden": self.echt and not self.verbunden,
-            "trennen": self.verbunden and ruhig,
-            "verbindung": self.echt and not self.verbunden,
+            "modus": offen and ruhig,
+            "verbinden": self.echt and offen,
+            "trennen": (self.verbunden or self.verbindet) and ruhig,
+            "verbindung": self.echt and offen,
             "auftrag": self.echt and ruhig,
             "pruefen": self.verbunden and ruhig,
             "vorschau": self.verbunden and self.geprueft and ruhig,
@@ -129,6 +143,7 @@ class Freigabe:
             "aufzeichnen": self.echt and ruhig,
             "export": self.aufzeichnung and ruhig,
             "ist_werte": self.verbunden,
+            "controller": self.verbunden and ruhig,
         }
 
     def sim_weg_frei(self, _weg):
@@ -138,6 +153,8 @@ class Freigabe:
     def zustand_text(self):
         if not self.echt:
             return "Simulation -- die GUI stellt die Achsen selbst"
+        if self.verbindet:
+            return "Echter Roboter -- verbindet ..."
         if not self.verbunden:
             return "Echter Roboter -- nicht verbunden"
         if self.faehrt:
@@ -149,8 +166,12 @@ class Freigabe:
         if not self.echt:
             return ("Betriebsart 'Echter Roboter' waehlen, um einen "
                     "Auftrag vorzubereiten.")
+        if self.verbindet:
+            return ("Die Verbindung wird aufgebaut (Adressen, Treiber, "
+                    "Controller). Trennen bricht ab.")
         if not self.verbunden:
-            return "Aktion und Ist-Thema pruefen, dann verbinden."
+            return ("Roboter-IP eintragen, Aktion und Ist-Thema pruefen, "
+                    "dann verbinden.")
         if self.faehrt:
             return "Der Roboter faehrt. Frei ist nur STOPP."
         if not self.geprueft:
@@ -178,17 +199,44 @@ class Freigabe:
         self.modus = modus
         return True
 
-    def verbinden(self):
+    def verbindung_beginnen(self):
+        """Der Aufbau startet: Treiber, Aktion, Ist-Werte, Controller."""
         if not self.freigaben()["verbinden"]:
             return False
+        self.verbindet = True
+        self._auftrag_zuruecksetzen()
+        return True
+
+    def verbinden(self):
+        """Die Verbindung steht. Auch ohne vorheriges verbindung_beginnen."""
+        if not (self.verbindet or self.freigaben()["verbinden"]):
+            return False
+        self.verbindet = False
         self.verbunden = True
         self._auftrag_zuruecksetzen()
         return True
 
     def trennen(self):
+        """Trennen -- oder den Aufbau abbrechen bzw. nach einem Fehler
+        zuruecknehmen."""
         if not self.freigaben()["trennen"]:
             return False
         self.verbunden = False
+        self.verbindet = False
+        self._auftrag_zuruecksetzen()
+        return True
+
+    def verbindung_verloren(self):
+        """Der Roboter schweigt oder der Treiber ist weg. Gilt auch
+        waehrend der Fahrt: sie ist dann zu Ende, ob der Roboter es meldet
+        oder nicht."""
+        if not (self.verbunden or self.verbindet):
+            return False
+        if self.faehrt and self.aufzeichnen:
+            self.aufzeichnung = True
+        self.faehrt = False
+        self.verbunden = False
+        self.verbindet = False
         self._auftrag_zuruecksetzen()
         return True
 
@@ -225,6 +273,8 @@ class Freigabe:
         return True
 
     def stoppen(self):
+        """STOPP -- und das Ende der Fahrt, wenn der Roboter sein Ergebnis
+        meldet: in beiden Faellen steht der Roboter danach woanders."""
         if not self.freigaben()["stopp"]:
             return False
         self.faehrt = False

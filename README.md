@@ -2,11 +2,13 @@
 
 Projekt auf GitHub: <https://github.com/fkwohlfeil/Display>
 
-> **Branch `ros_control_Anbindung` (GUI 2.6, Entwurf):** Fenster „Echter Roboter“
-> (nur Bedienentwurf), Fenster „Sensoren...“ mit CSV-Aufzeichnung und ein
-> ROS-2-Knoten für das Tinkerforge IMU Brick 2.0. Die Dokumentation ist dafür
-> noch nicht nachgezogen; Stand, Inbetriebnahme und Testergebnisse stehen in
+> **GUI 2.6:** Fenster „Echter Roboter“ (Roboter-IP, `ur_robot_driver`,
+> ros2_control-Controller, vier Stufen bis zur Fahrt, STOPP, Soll/Ist-CSV),
+> Fenster „Sensoren...“ mit CSV-Aufzeichnung und ein ROS-2-Knoten für das
+> Tinkerforge IMU Brick 2.0. Die Dokumentation ist dafür noch nicht
+> nachgezogen; Inbetriebnahme, Sicherungen und Testergebnisse stehen in
 > [docs/Notizen_ros_control_Anbindung.md](docs/Notizen_ros_control_Anbindung.md).
+> Ohne Roboter ausprobieren: `python3 roboter_gegenstelle.py`.
 
 Tkinter-Oberfläche für ROS 2 (Humble und Jazzy) und MoveIt: URDF laden und
 bearbeiten, Achsen vorgeben, Vorwärtskinematik rechnen, TF senden, Punktfolgen
